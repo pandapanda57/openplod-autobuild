@@ -25,8 +25,9 @@ What each build changes compared with official OpenPlod:
   - **LM Studio** as a local text provider for summaries, documents and chat: no key, its default address filled in, a model list with context sizes, Test connection and a one-click switch; OpenPlod never starts LM Studio, and an answer from a transcript longer than the loaded context is refused rather than saved
   - Settings in sections (General, Recording & import, Transcription, AI models, Storage & backup, Advanced) that save as you change them, with Auto-transcribe and Auto-summarize in one place
   - Ask AI with a local model (LM Studio, Ollama): no consent box, questions from a recording's preview are sent at once, and up to 5 minutes per answer
+  - React Router 7: the build upgrades react-router and react-router-dom to 7.18.3 or later (6.x has a high advisory, GHSA-x8j4-g9rr-8j87), and the patch removes the version 6 `future` prop
 - **Updater**: points at this repository and trusts only this repository's signing key.
 
-Before anything is published, every build must pass: the patches applying cleanly, OpenPlod's typecheck and tests (five test files that also fail on Windows in the official release are allowed to fail), no high or critical advisory in a shipped npm package, no blocking Rust advisory (`.github/osv-ignore.txt` lists the accepted ones with reasons), and a scan of the built files for credentials. A failed run opens an issue and publishes nothing.
+Before anything is published, every build must pass: the patches applying cleanly, OpenPlod's typecheck, web build and tests (five test files that also fail on Windows in the official release are allowed to fail), no high or critical advisory in a shipped npm package, no blocking Rust advisory (`.github/osv-ignore.txt` lists the accepted ones with reasons), and a scan of the built files for credentials. A failed run opens an issue and publishes nothing.
 
 Builds are **unsigned for Windows** (SmartScreen may warn on a manual install). Updates are signed with this repository's updater key, and the app refuses any update not signed with it.

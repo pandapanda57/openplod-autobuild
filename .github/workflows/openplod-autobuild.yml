@@ -105,6 +105,19 @@ jobs:
             Pop-Location
           }
 
+      - name: Upgrade React Router to 7 (advisory GHSA-x8j4-g9rr-8j87 in 6.x)
+        # OpenPlod v1.1.0 pins react-router-dom 6; the fix is only in 7.18.3 or later.
+        # Patch 0019 removes the one v6-only prop (BrowserRouter future flags).
+        working-directory: openplod/web
+        run: |
+          bun add react-router@^7.18.3 react-router-dom@^7.18.3
+          if ($LASTEXITCODE) { throw 'Could not upgrade React Router to 7' }
+          bun install
+          if ($LASTEXITCODE) { throw 'bun install failed in web after the React Router upgrade' }
+          $version = (Get-Content node_modules/react-router/package.json -Raw | ConvertFrom-Json).version
+          if ([version]$version -lt [version]'7.18.3') { throw "React Router is $version, expected 7.18.3 or later" }
+          Write-Host "React Router $version"
+
       - name: Update Rust crates (at least a day old)
         working-directory: openplod
         run: |
@@ -163,14 +176,15 @@ jobs:
           bun ../autobuild/.github/scripts/osv-gate.ts ../autobuild/.github/osv-ignore.txt src-tauri/Cargo.lock src-tauri/plaud-bridge/Cargo.lock
           if ($LASTEXITCODE) { throw 'Blocking Rust advisory' }
 
-      - name: Typecheck
+      - name: Typecheck, and build the web app
         if: steps.plan.outputs.changed == 'true'
         working-directory: openplod
         run: |
           bun x tsc --noEmit
           if ($LASTEXITCODE) { throw 'Typecheck failed (server)' }
-          Push-Location web; bun x tsc -b; $code = $LASTEXITCODE; Pop-Location
-          if ($code) { throw 'Typecheck failed (web)' }
+          # web "build" = tsc -b && vite build: a type error or a bundle error stops the run here.
+          Push-Location web; bun run build; $code = $LASTEXITCODE; Pop-Location
+          if ($code) { throw 'Typecheck or bundle failed (web)' }
 
       - name: Test
         if: steps.plan.outputs.changed == 'true'

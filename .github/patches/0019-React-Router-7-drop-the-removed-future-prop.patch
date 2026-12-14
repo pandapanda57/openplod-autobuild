@@ -1,0 +1,21 @@
+Subject: [PATCH] React Router 7: drop the removed future prop
+
+React Router 6 (6.30.6) has a high advisory, GHSA-x8j4-g9rr-8j87 (ReDoS in matchPath and
+matchRoutes), fixed in 7.18.3. The auto-build upgrades react-router and react-router-dom to
+^7.18.3. Version 7 removed the future prop of BrowserRouter. The two flags it set
+(v7_startTransition, v7_relativeSplatPath) are the default behaviour in version 7, so the app
+works the same without them.
+---
+diff --git a/web/src/App.tsx b/web/src/App.tsx
+index 5618315..6a3af71 100644
+--- a/web/src/App.tsx
++++ b/web/src/App.tsx
+@@ -35,7 +35,7 @@ export default function App() {
+   const locale = useLocale()
+   return (
+     <RuntimeGate>
+-      <BrowserRouter key={locale} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
++      <BrowserRouter key={locale}>
+         <SharedAudioRouter />
+         <UpdateBanner />
+         <TrayNavigation />
