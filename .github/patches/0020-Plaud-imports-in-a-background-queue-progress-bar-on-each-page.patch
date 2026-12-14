@@ -1,0 +1,1365 @@
+Subject: [PATCH] Plaud imports in a background queue, progress bar on each page
+
+The Plaud Device page and the Get from Plaud dialog held the list of recordings to import, so
+leaving the page (or closing the window to the tray) let the current recording finish but dropped
+the rest, and "Import, then delete" never deleted. The background service now holds the list
+(src/sync/plaud-import-queue.ts): each recording still uses its own Bluetooth connection, the
+delete starts only after that recording imported (and plaud-direct verifies the vault copy first),
+Cancel stops the current recording and drops the rest. The queue waits up to 3 minutes when
+another Bluetooth operation holds the recorder, and automatic import skips its 60-second check
+while the queue runs. GET /api/plaud/activity reports the queue (current recording, phase, bytes)
+and automatic import (checking, importing, last error).
+
+The top bar of each page shows that status: "Plaud import 2 of 5 · Downloading 42% · about 3 min
+left", automatic checks, and the last automatic-import error in red; a click opens the Plaud Device
+page. The taskbar button and tray tooltip show the batch progress. The Plaud Device page shows a
+batch bar, the current recording in MB and the waiting recordings, and picks a running import up
+again when it opens. Imported and failed recordings get a notification in the bell.
+---
+diff --git a/src/api/plaud-import-route.test.ts b/src/api/plaud-import-route.test.ts
+new file mode 100644
+index 0000000..1a6fa89
+--- /dev/null
++++ b/src/api/plaud-import-route.test.ts
+@@ -0,0 +1,28 @@
++import { expect, test } from 'bun:test';
++import plaud from './plaud';
++
++const post = (body: unknown) =>
++  plaud.request('/device-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
++
++test('device import needs a confirmation and valid session IDs', async () => {
++  expect((await post({ sessionIds: [1] })).status).toBe(400);
++  expect((await post({ sessionIds: [], confirm: true })).status).toBe(400);
++  expect((await post({ sessionIds: ['1'], confirm: true })).status).toBe(400);
++  expect((await post({ confirm: true })).status).toBe(400);
++});
++
++test('"Import, then delete" is refused unless the desktop app calls over loopback', async () => {
++  // app.request has no socket, so the caller is never loopback: refused before any Bluetooth work.
++  const refused = await post({ sessionIds: [1794594645], confirm: true, deleteAfter: true });
++  expect(refused.status).toBe(403);
++  expect((await refused.json()).error).toContain('desktop app');
++});
++
++test('the activity status is idle before any import', async () => {
++  const response = await plaud.request('/activity');
++  expect(response.status).toBe(200);
++  const body = await response.json();
++  expect(body.data.queue).toMatchObject({ state: 'idle', total: 0, current: null });
++  // The test database has no settings table: the automatic part is null, the queue still answers.
++  expect('automatic' in body.data).toBe(true);
++});
+diff --git a/src/api/plaud.ts b/src/api/plaud.ts
+index 2eff2d8..61c0b63 100644
+--- a/src/api/plaud.ts
++++ b/src/api/plaud.ts
+@@ -8,6 +8,7 @@ import { existsSync, mkdirSync } from 'node:fs';
+ import { basename, resolve } from 'node:path';
+ import { db, sqlite } from '../db/client';
+ import { PlaudAutoImport } from '../sync/plaud-auto-import';
++import { PlaudImportQueue } from '../sync/plaud-import-queue';
+ import { recordings, userSettings } from '../db/schema';
+ import { and, eq } from 'drizzle-orm';
+ import { configuredSyncPath, fingerprintFile, importRecordingFile, incomingDirectory, safeFilename } from '../library/recording-library';
+@@ -61,7 +62,26 @@ app.post('/authorizations/:id/approve', async c => {
+ });
+ app.post('/authorizations/:id/acknowledge', c => c.json({ success: true, data: enrollment.remove(c.req.param('id')) }));
+ app.delete('/authorizations/:id', c => localOwner(c) ? c.json({ success: true, data: enrollment.remove(c.req.param('id')) }) : c.json({ success: false, error: 'Use the desktop to decline authorization.' }, 403));
+-let importJob: { id: string; state: 'running' | 'complete' | 'failed'; result?: Awaited<ReturnType<typeof importDirectPlaudRecording>>; error?: string } | null = null;
++// The background import queue: the service holds the list, so leaving the page does not stop it.
++export const plaudImports = new PlaudImportQueue({
++  import: (sessionId, onProgress) => importDirectPlaudRecording(sessionId, onProgress),
++  delete: sessionId => deleteDirectPlaudRecording(sessionId, findVaultRecording),
++  cancel: cancelDirectPlaud,
++});
++// The automatic check skips its turn while the queue runs, so neither fails with "already running".
++automaticPlaud.pauseWhile(() => plaudImports.busy());
++
++async function findVaultRecording(sourceRecordingId: string) {
++  const rows = await db.select({ id: recordings.id, filePath: recordings.filePath, sourceRecordingId: recordings.sourceRecordingId, retentionState: recordings.retentionState })
++    .from(recordings).where(and(eq(recordings.sourceProvider, 'plaud'), eq(recordings.sourceRecordingId, sourceRecordingId)));
++  return rows.find(row => row.retentionState === 'active') ?? rows[0];
++}
++
++/** Only the desktop app itself may delete from the recorder (see /device-delete). */
++const desktopCaller = (c: Parameters<typeof localOwner>[0]) => {
++  const caller = principalOf(c)?.kind;
++  return localOwner(c) && (caller === 'desktop' || caller === 'open');
++};
+ 
+ app.get('/device-recordings', async c => {
+   c.header('Cache-Control', 'no-store');
+@@ -80,23 +100,45 @@ app.get('/device-recordings', async c => {
+   }
+ });
+ 
++// One status for the progress bar: the import queue and the automatic check.
++app.get('/activity', c => {
++  c.header('Cache-Control', 'no-store');
++  // The queue status must reach the progress bar even if the settings table cannot be read.
++  let automatic: ReturnType<typeof automaticPlaud.status> | null = null;
++  try { automatic = automaticPlaud.status(); } catch { automatic = null; }
++  return c.json({ success: true, data: { queue: plaudImports.status(),
++    automatic: automatic && { enabled: automatic.enabled, running: automatic.running, lastChecked: automatic.lastChecked, error: automatic.error, retryAt: automatic.retryAt, current: automatic.current } } });
++});
++
++// Body: { sessionIds: number[] } (or { sessionId } from older callers), confirm: true, and
++// deleteAfter: true for "Import, then delete" (desktop app only, like /device-delete).
+ app.post('/device-import', async c => {
+-  const body = await c.req.json<{ sessionId?: number; confirm?: boolean }>();
+-  if (!body.confirm || !Number.isSafeInteger(body.sessionId)) return c.json({ success: false, error: 'A session ID and import confirmation are required' }, 400);
+-  if (importJob?.state === 'running') return c.json({ success: false, error: 'A Plaud import is already running' }, 409);
+-  const job: NonNullable<typeof importJob> = { id: crypto.randomUUID(), state: 'running' };
+-  importJob = job;
+-  void importDirectPlaudRecording(body.sessionId!).then(result => { job.result = result; job.state = 'complete'; })
+-    .catch(error => { job.error = error instanceof Error ? error.message : 'Plaud import failed'; job.state = 'failed'; });
+-  return c.json({ success: true, data: { id: job.id } }, 202);
++  let body: { sessionId?: unknown; sessionIds?: unknown; confirm?: unknown; deleteAfter?: unknown };
++  try { body = await c.req.json(); } catch { body = {}; }
++  const ids = Array.isArray(body.sessionIds) ? body.sessionIds : body.sessionId !== undefined ? [body.sessionId] : [];
++  if (body.confirm !== true || !ids.length || ids.length > 500 || !ids.every(id => Number.isSafeInteger(id))) return c.json({ success: false, error: 'A session ID and import confirmation are required' }, 400);
++  const deleteAfter = body.deleteAfter === true;
++  if (deleteAfter && !desktopCaller(c)) return c.json({ success: false, error: 'Deleting from the recorder must happen in the OpenPlod desktop app.' }, 403);
++  try {
++    const status = plaudImports.add((ids as number[]).map(sessionId => ({ sessionId, deleteAfter })));
++    return c.json({ success: true, data: { id: status.id, queue: status } }, 202);
++  } catch (error) {
++    return c.json({ success: false, error: error instanceof Error ? error.message : 'Plaud import could not start' }, 400);
++  }
+ });
+ 
++// Older callers poll one import. Answers from the queue: running until that recording is done.
+ app.get('/device-import/:id', c => {
+   c.header('Cache-Control', 'no-store');
+-  return importJob?.id === c.req.param('id') ? c.json({ success: true, data: importJob })
+-    : c.json({ success: false, error: 'Import job unavailable; refresh the library before retrying' }, 404);
++  const queue = plaudImports.status();
++  if (queue.id !== c.req.param('id')) return c.json({ success: false, error: 'Import job unavailable; refresh the library before retrying' }, 404);
++  const last = queue.imported.at(-1), failure = queue.failures.at(-1);
++  const state = queue.state === 'running' ? 'running' : queue.imported.length ? 'complete' : 'failed';
++  return c.json({ success: true, data: { id: queue.id, state, queue,
++    ...(state === 'complete' && last ? { result: { recording: { id: last.recordingId }, added: last.added } } : {}),
++    ...(state === 'failed' ? { error: failure?.error ?? (queue.state === 'cancelled' ? 'Plaud import cancelled' : 'Plaud import failed') } : {}) } });
+ });
+-app.post('/device-cancel', c => { cancelDirectPlaud(); return c.json({ success: true }); });
++app.post('/device-cancel', c => { plaudImports.cancel(); cancelDirectPlaud(); return c.json({ success: true, data: plaudImports.status() }); });
+ 
+ // Deleting the recorder's copy is irreversible, so it is allowed only from this computer and
+ // only for a recording whose vault copy verifies (see verifyVaultCopy).
+@@ -112,13 +154,9 @@ app.post('/device-delete', async c => {
+   // Deleting a recording that is not in the vault needs its own, separate confirmation.
+   const withoutCopy = body.withoutCopy === true;
+   if (withoutCopy && body.confirmPermanentLoss !== true) return c.json({ success: false, error: 'Deleting without a saved copy needs confirmation that the audio will be lost' }, 400);
+-  if (importJob?.state === 'running') return c.json({ success: false, error: 'A Plaud import is running. Delete after it finishes.' }, 409);
++  if (plaudImports.busy()) return c.json({ success: false, error: 'A Plaud import is running. Delete after it finishes.' }, 409);
+   try {
+-    const result = await deleteDirectPlaudRecording(body.sessionId as number, async sourceRecordingId => {
+-      const rows = await db.select({ id: recordings.id, filePath: recordings.filePath, sourceRecordingId: recordings.sourceRecordingId, retentionState: recordings.retentionState })
+-        .from(recordings).where(and(eq(recordings.sourceProvider, 'plaud'), eq(recordings.sourceRecordingId, sourceRecordingId)));
+-      return rows.find(row => row.retentionState === 'active') ?? rows[0];
+-    }, { withoutCopy });
++    const result = await deleteDirectPlaudRecording(body.sessionId as number, findVaultRecording, { withoutCopy });
+     return c.json({ success: true, data: result });
+   } catch (error) {
+     return c.json({ success: false, error: error instanceof Error ? error.message : 'Delete from the recorder failed' }, 409);
+diff --git a/src/sync/plaud-auto-import.ts b/src/sync/plaud-auto-import.ts
+index f9683c0..c403798 100644
+--- a/src/sync/plaud-auto-import.ts
++++ b/src/sync/plaud-auto-import.ts
+@@ -1,5 +1,5 @@
+ import type { Database } from 'bun:sqlite';
+-import { directPlaudConfigured, importDirectPlaudRecording, readDirectPlaudRecordings } from './plaud-direct';
++import { directPlaudConfigured, importDirectPlaudRecording, readDirectPlaudRecordings, type DirectImportProgress } from './plaud-direct';
+ 
+ export class PlaudAutoImport {
+   private running = false;
+@@ -8,6 +8,9 @@ export class PlaudAutoImport {
+   private error: string | null = null;
+   private failures = 0;
+   private retryAt = 0;
++  private current: { sessionId: number; phase: DirectImportProgress['phase']; bytesDone: number; bytesTotal: number } | null = null;
++  /** True while something else (the manual import queue) owns the recorder: the check waits. */
++  private paused: () => boolean = () => false;
+   constructor(private database: Database, private adapter = { configured: directPlaudConfigured, list: readDirectPlaudRecordings, import: importDirectPlaudRecording }) {
+     database.exec(`CREATE TABLE IF NOT EXISTS plaud_import_events (id INTEGER PRIMARY KEY AUTOINCREMENT, recording_id TEXT NOT NULL, created_at TEXT NOT NULL);`);
+   }
+@@ -17,10 +20,12 @@ export class PlaudAutoImport {
+     this.database.query("INSERT INTO user_settings(key,value) VALUES('directPlaudAutoImport',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(enabled));
+     return this.status();
+   }
++  pauseWhile(paused: () => boolean) { this.paused = paused; }
+   status() { return { enabled: this.enabled(), running: this.running, lastChecked: this.lastChecked, error: this.error,
++    current: this.current && { ...this.current }, retryAt: this.retryAt ? new Date(this.retryAt).toISOString() : null,
+     events: this.database.query('SELECT id,recording_id AS recordingId,created_at AS createdAt FROM plaud_import_events ORDER BY id DESC LIMIT 10').all() }; }
+   async tick() {
+-    if (this.running || !this.enabled() || Date.now() < this.retryAt) return;
++    if (this.running || !this.enabled() || Date.now() < this.retryAt || this.paused()) return;
+     this.running = true;
+     try {
+       const result = await this.adapter.list(); this.lastChecked = result.checkedAt;
+@@ -30,11 +35,18 @@ export class PlaudAutoImport {
+       ).all('plaud') as { sourceId: string }[]).map(row => row.sourceId));
+       for (const session of result.sessions) {
+         const source = `${result.serial}:${session.sessionId}`; observed.set(source, session.size);
+-        if (!this.enabled()) break;
++        if (!this.enabled() || this.paused()) break;
+         // Wait for an unchanged second observation so in-progress recordings are not imported.
+         if (session.size <= 512 || this.previous.get(source) !== session.size) continue;
+         if (existing.has(source)) continue;
+-        const imported = await this.adapter.import(session.sessionId);
++        this.current = { sessionId: session.sessionId, phase: 'downloading', bytesDone: 0, bytesTotal: session.size };
++        const imported = await this.adapter.import(session.sessionId, progress => {
++          if (!this.current) return;
++          this.current.phase = progress.phase;
++          if (progress.bytesDone !== undefined) this.current.bytesDone = progress.bytesDone;
++          if (progress.bytesTotal !== undefined) this.current.bytesTotal = progress.bytesTotal;
++        });
++        this.current = null;
+         if (imported.added || imported.recording.sourceRecordingId === source) existing.add(source);
+         if (imported.added) this.database.query('INSERT INTO plaud_import_events(recording_id,created_at) VALUES(?,?)').run(imported.recording.id, new Date().toISOString());
+       }
+@@ -43,6 +55,6 @@ export class PlaudAutoImport {
+     } catch (e) {
+       this.error = e instanceof Error ? e.message : 'Plaud automatic import unavailable.';
+       this.retryAt = Date.now() + Math.min(15 * 60000, 30000 * 2 ** Math.min(this.failures++, 5));
+-    } finally { this.running = false; }
++    } finally { this.running = false; this.current = null; }
+   }
+ }
+diff --git a/src/sync/plaud-direct.ts b/src/sync/plaud-direct.ts
+index 470439a..41acff5 100644
+--- a/src/sync/plaud-direct.ts
++++ b/src/sync/plaud-direct.ts
+@@ -103,7 +103,10 @@ async function runAudioTool(command: string[]) {
+   } finally { clearTimeout(timer); }
+ }
+ 
+-export async function importDirectPlaudRecording(sessionId: number) {
++/** Progress of one import, for the app's progress bar (see plaud-import-queue). */
++export type DirectImportProgress = { phase: 'downloading' | 'saving'; bytesDone?: number; bytesTotal?: number };
++
++export async function importDirectPlaudRecording(sessionId: number, onProgress?: (progress: DirectImportProgress) => void) {
+   if (!Number.isSafeInteger(sessionId) || sessionId < 0 || sessionId > 0xffffffff) throw new Error('Invalid Plaud session ID');
+   return withDevice(async (connection, identity, signal) => {
+     const sessions = await listPlaudSessions(connection);
+@@ -115,8 +118,14 @@ export async function importDirectPlaudRecording(sessionId: number) {
+     const previous = await readFile(resumePath).catch(() => Buffer.alloc(0));
+     const prefix = previous.subarray(0, Math.min(previous.length, selected.size - 1));
+     const checkpoint = await openPlaudCheckpoint(resumePath, prefix.length);
+-    const downloaded = await downloadPlaudSession(connection, selected, { prefix, checkpoint: bytes => checkpoint.save(bytes) })
++    onProgress?.({ phase: 'downloading', bytesDone: prefix.length, bytesTotal: selected.size });
++    // The checkpoint runs about every 64 KB with all bytes received so far (resumed bytes included).
++    const downloaded = await downloadPlaudSession(connection, selected, { prefix, checkpoint: bytes => {
++      onProgress?.({ phase: 'downloading', bytesDone: Math.min(bytes.length, selected.size), bytesTotal: selected.size });
++      return checkpoint.save(bytes);
++    } })
+       .finally(() => checkpoint.close());
++    onProgress?.({ phase: 'saving', bytesDone: selected.size, bytesTotal: selected.size });
+     // REL-02: the tail algorithm is unconfirmed, so this records evidence and only a confirmed
+     // algorithm can reject. A rejected transfer keeps its bytes in quarantine for inspection.
+     const tailChecksum = evaluateTailChecksum(downloaded.bytes, downloaded.tailCrc);
+diff --git a/src/sync/plaud-import-queue.test.ts b/src/sync/plaud-import-queue.test.ts
+new file mode 100644
+index 0000000..535bef5
+--- /dev/null
++++ b/src/sync/plaud-import-queue.test.ts
+@@ -0,0 +1,138 @@
++import { expect, test } from 'bun:test';
++import { Database } from 'bun:sqlite';
++import { PlaudImportQueue, type PlaudImportProgress, type PlaudQueueAdapter } from './plaud-import-queue';
++import { PlaudAutoImport } from './plaud-auto-import';
++
++const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
++async function until(check: () => boolean, ms = 2000) {
++  const end = Date.now() + ms;
++  while (!check()) { if (Date.now() > end) throw new Error('condition not met in time'); await tick(2); }
++}
++
++/** A recorder stand-in: each import waits until the test releases it. */
++function fakeDevice() {
++  const calls: string[] = [];
++  const gates = new Map<number, { release: () => void; fail: (error: Error) => void; progress: (p: PlaudImportProgress) => void }>();
++  let cancels = 0;
++  const adapter: PlaudQueueAdapter = {
++    import: (sessionId, onProgress) => new Promise((resolve, reject) => {
++      calls.push(`import ${sessionId}`);
++      gates.set(sessionId, { release: () => resolve({ added: true, recording: { id: `rec-${sessionId}` } }), fail: reject, progress: onProgress });
++    }),
++    delete: async sessionId => { calls.push(`delete ${sessionId}`); return { deleted: true, alreadyGone: false }; },
++    cancel: () => { cancels++; for (const gate of gates.values()) gate.fail(new Error('aborted')); },
++  };
++  return { adapter, calls, gates, cancels: () => cancels };
++}
++
++test('a batch imports each recording in order and reports the bytes of the current one', async () => {
++  const device = fakeDevice();
++  const queue = new PlaudImportQueue(device.adapter);
++  const started = queue.add([{ sessionId: 1, deleteAfter: false }, { sessionId: 2, deleteAfter: false }]);
++  expect(started.state).toBe('running');
++  expect(started.total).toBe(2);
++  await until(() => device.gates.has(1));
++  device.gates.get(1)!.progress({ phase: 'downloading', bytesDone: 400, bytesTotal: 1000 });
++  let status = queue.status();
++  expect(status.current).toMatchObject({ sessionId: 1, phase: 'downloading', bytesDone: 400, bytesTotal: 1000 });
++  expect(status.waiting.map(item => item.sessionId)).toEqual([2]);
++  device.gates.get(1)!.release();
++  await until(() => device.gates.has(2));
++  expect(queue.status().completed).toBe(1);
++  device.gates.get(2)!.release();
++  await until(() => !queue.busy());
++  status = queue.status();
++  expect(status.state).toBe('complete');
++  expect(status.imported.map(item => item.recordingId)).toEqual(['rec-1', 'rec-2']);
++  expect(status.current).toBeNull();
++  expect(device.calls).toEqual(['import 1', 'import 2']);
++});
++
++test('recordings added while a batch runs join that batch once', async () => {
++  const device = fakeDevice();
++  const queue = new PlaudImportQueue(device.adapter);
++  const first = queue.add([{ sessionId: 1, deleteAfter: false }]);
++  await until(() => device.gates.has(1));
++  const second = queue.add([{ sessionId: 1, deleteAfter: false }, { sessionId: 3, deleteAfter: false }, { sessionId: 3, deleteAfter: false }]);
++  expect(second.id).toBe(first.id);
++  expect(second.total).toBe(2);
++  device.gates.get(1)!.release();
++  await until(() => device.gates.has(3));
++  device.gates.get(3)!.release();
++  await until(() => !queue.busy());
++  expect(device.calls).toEqual(['import 1', 'import 3']);
++});
++
++test('cancel stops the current recording and drops the waiting ones', async () => {
++  const device = fakeDevice();
++  const queue = new PlaudImportQueue(device.adapter);
++  queue.add([{ sessionId: 1, deleteAfter: false }, { sessionId: 2, deleteAfter: false }, { sessionId: 3, deleteAfter: false }]);
++  await until(() => device.gates.has(1));
++  queue.cancel();
++  await until(() => !queue.busy());
++  const status = queue.status();
++  expect(status.state).toBe('cancelled');
++  expect(status.failures).toEqual([]);
++  expect(status.waiting).toEqual([]);
++  expect(device.cancels()).toBe(1);
++  expect(device.calls).toEqual(['import 1']);
++});
++
++test('one failed recording does not stop the batch, and it is never deleted', async () => {
++  const device = fakeDevice();
++  const queue = new PlaudImportQueue(device.adapter);
++  queue.add([{ sessionId: 1, deleteAfter: true }, { sessionId: 2, deleteAfter: true }]);
++  await until(() => device.gates.has(1));
++  device.gates.get(1)!.fail(new Error('Recording is no longer available on the Plaud'));
++  await until(() => device.gates.has(2));
++  device.gates.get(2)!.release();
++  await until(() => !queue.busy());
++  const status = queue.status();
++  expect(status.state).toBe('failed');
++  expect(status.failures).toEqual([{ sessionId: 1, error: 'Recording is no longer available on the Plaud' }]);
++  expect(status.imported).toEqual([{ sessionId: 2, recordingId: 'rec-2', added: true, deleted: true }]);
++  // Delete only after its own import succeeded.
++  expect(device.calls).toEqual(['import 1', 'import 2', 'delete 2']);
++});
++
++test('when another Bluetooth operation holds the recorder, the queue waits and tries again', async () => {
++  let attempts = 0;
++  const queue = new PlaudImportQueue({
++    import: async () => { attempts++; if (attempts < 3) throw new Error('A Plaud Bluetooth operation is already running'); return { added: true, recording: { id: 'rec-9' } }; },
++    delete: async () => ({ deleted: true, alreadyGone: false }),
++    cancel: () => {},
++  }, { busyRetryMs: 5 });
++  queue.add([{ sessionId: 9, deleteAfter: false }]);
++  await until(() => !queue.busy());
++  expect(attempts).toBe(3);
++  expect(queue.status().state).toBe('complete');
++});
++
++test('the queue gives up waiting for a busy recorder after its time limit', async () => {
++  const queue = new PlaudImportQueue({
++    import: async () => { throw new Error('A Plaud Bluetooth operation is already running'); },
++    delete: async () => ({ deleted: true, alreadyGone: false }),
++    cancel: () => {},
++  }, { busyRetryMs: 5, busyWaitMs: 30 });
++  queue.add([{ sessionId: 9, deleteAfter: false }]);
++  await until(() => !queue.busy());
++  expect(queue.status().failures[0]?.error).toContain('already running');
++});
++
++test('automatic import skips its check while the import queue owns the recorder', async () => {
++  const db = new Database(':memory:');
++  try {
++    db.exec("CREATE TABLE user_settings(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE recordings(id TEXT,source_provider TEXT,source_recording_id TEXT); INSERT INTO user_settings VALUES('directPlaudAutoImport','true')");
++    let lists = 0, busy = true;
++    const automatic = new PlaudAutoImport(db, {
++      configured: () => true,
++      list: async () => { lists++; return { serial: 'device', checkedAt: new Date().toISOString(), sessions: [] }; },
++      import: async () => { throw new Error('not expected'); },
++    });
++    automatic.pauseWhile(() => busy);
++    await automatic.tick(); expect(lists).toBe(0);
++    busy = false;
++    await automatic.tick(); expect(lists).toBe(1);
++    expect(automatic.status()).toMatchObject({ running: false, current: null, error: null });
++  } finally { db.close(); }
++});
+diff --git a/src/sync/plaud-import-queue.ts b/src/sync/plaud-import-queue.ts
+new file mode 100644
+index 0000000..0cafa5b
+--- /dev/null
++++ b/src/sync/plaud-import-queue.ts
+@@ -0,0 +1,139 @@
++/**
++ * The background queue for Plaud Bluetooth imports.
++ *
++ * The service, not the page, holds the list of recordings to import, so leaving the Plaud Device
++ * page (or closing the window to the tray) no longer stops an import part-way. Each recording
++ * still uses its own Bluetooth connection (the tested resume-and-retry path in plaud-direct).
++ * "Import, then delete" runs here too: the delete starts only after the import of that recording
++ * succeeded, and plaud-direct verifies the vault copy before it deletes.
++ *
++ * status() is what the app shows in its progress bar: the batch, the current recording, its phase
++ * and the bytes received from the recorder.
++ */
++
++export type PlaudImportPhase = 'waiting' | 'connecting' | 'downloading' | 'saving' | 'deleting';
++
++export interface PlaudImportProgress { phase: PlaudImportPhase; bytesDone?: number; bytesTotal?: number }
++
++export interface PlaudQueueItem { sessionId: number; deleteAfter: boolean }
++
++export interface PlaudQueueStatus {
++  /** Changes for each new batch; a batch grows while it runs when more recordings are added. */
++  id: string | null;
++  state: 'idle' | 'running' | 'complete' | 'failed' | 'cancelled';
++  total: number;
++  /** Recordings finished in this batch, imported or failed. */
++  completed: number;
++  current: (PlaudQueueItem & { phase: PlaudImportPhase; bytesDone: number; bytesTotal: number; startedAt: string }) | null;
++  waiting: PlaudQueueItem[];
++  imported: { sessionId: number; recordingId: string; added: boolean; deleted: boolean }[];
++  failures: { sessionId: number; error: string }[];
++  startedAt: string | null;
++  finishedAt: string | null;
++}
++
++export interface PlaudQueueAdapter {
++  import(sessionId: number, onProgress: (progress: PlaudImportProgress) => void): Promise<{ added: boolean; recording: { id: string } }>;
++  delete(sessionId: number): Promise<{ deleted: boolean; alreadyGone: boolean }>;
++  /** Aborts the Bluetooth operation in progress. */
++  cancel(): void;
++}
++
++const BUSY = /already running/i;
++
++export class PlaudImportQueue {
++  private batch: PlaudQueueStatus = PlaudImportQueue.empty();
++  private cancelled = false;
++
++  constructor(private adapter: PlaudQueueAdapter, private options: { busyRetryMs?: number; busyWaitMs?: number } = {}) {}
++
++  private static empty(): PlaudQueueStatus {
++    return { id: null, state: 'idle', total: 0, completed: 0, current: null, waiting: [], imported: [], failures: [], startedAt: null, finishedAt: null };
++  }
++
++  busy() { return this.batch.state === 'running'; }
++
++  status(): PlaudQueueStatus {
++    const batch = this.batch;
++    return { ...batch, current: batch.current && { ...batch.current }, waiting: batch.waiting.map(item => ({ ...item })),
++      imported: batch.imported.map(item => ({ ...item })), failures: batch.failures.map(item => ({ ...item })) };
++  }
++
++  /**
++   * Adds recordings. A running batch takes them at its end; otherwise a new batch starts.
++   * A recording already waiting or in progress is not added twice.
++   */
++  add(items: PlaudQueueItem[]): PlaudQueueStatus {
++    const valid = items.filter(item => Number.isSafeInteger(item.sessionId) && item.sessionId >= 0 && item.sessionId <= 0xffffffff);
++    if (!valid.length) throw new Error('A Plaud session ID is required');
++    if (!this.busy()) {
++      this.batch = { ...PlaudImportQueue.empty(), id: crypto.randomUUID(), state: 'running', startedAt: new Date().toISOString() };
++      this.cancelled = false;
++    }
++    const batch = this.batch;
++    for (const item of valid) {
++      const present = batch.current?.sessionId === item.sessionId ? batch.current : batch.waiting.find(entry => entry.sessionId === item.sessionId);
++      if (present) { present.deleteAfter ||= item.deleteAfter; continue; }
++      batch.waiting.push({ sessionId: item.sessionId, deleteAfter: item.deleteAfter });
++      batch.total++;
++    }
++    if (!batch.current) void this.run(batch);
++    return this.status();
++  }
++
++  /** Stops the current recording and drops the waiting ones. Saved recordings stay in the vault. */
++  cancel() {
++    if (!this.busy()) return this.status();
++    this.cancelled = true;
++    this.batch.waiting = [];
++    this.adapter.cancel();
++    return this.status();
++  }
++
++  private async run(batch: PlaudQueueStatus) {
++    while (batch === this.batch && batch.waiting.length && !this.cancelled) {
++      const item = batch.waiting.shift()!;
++      batch.current = { ...item, phase: 'connecting', bytesDone: 0, bytesTotal: 0, startedAt: new Date().toISOString() };
++      try {
++        const result = await this.withDevice(batch, () => this.adapter.import(item.sessionId, progress => {
++          if (batch.current?.sessionId !== item.sessionId) return;
++          batch.current.phase = progress.phase;
++          if (progress.bytesTotal !== undefined) batch.current.bytesTotal = progress.bytesTotal;
++          if (progress.bytesDone !== undefined) batch.current.bytesDone = progress.bytesDone;
++        }));
++        const entry = { sessionId: item.sessionId, recordingId: result.recording.id, added: result.added, deleted: false };
++        batch.imported.push(entry);
++        if (item.deleteAfter && !this.cancelled) {
++          batch.current.phase = 'deleting';
++          const removed = await this.withDevice(batch, () => this.adapter.delete(item.sessionId));
++          entry.deleted = removed.deleted || removed.alreadyGone;
++        }
++      } catch (error) {
++        if (!this.cancelled) batch.failures.push({ sessionId: item.sessionId, error: error instanceof Error ? error.message : 'Plaud import failed' });
++      } finally {
++        batch.completed++;
++        batch.current = null;
++      }
++    }
++    if (batch !== this.batch) return;
++    batch.state = this.cancelled ? 'cancelled' : batch.failures.length ? 'failed' : 'complete';
++    batch.finishedAt = new Date().toISOString();
++  }
++
++  /**
++   * Another Bluetooth operation (a page's device check, or an automatic import that started a
++   * moment before this batch) can hold the recorder. Wait for it instead of failing the recording.
++   */
++  private async withDevice<T>(batch: PlaudQueueStatus, operation: () => Promise<T>): Promise<T> {
++    const deadline = Date.now() + (this.options.busyWaitMs ?? 180000);
++    for (;;) {
++      try { return await operation(); }
++      catch (error) {
++        if (this.cancelled || batch !== this.batch || !(error instanceof Error) || !BUSY.test(error.message) || Date.now() >= deadline) throw error;
++        if (batch.current) batch.current.phase = 'waiting';
++        await new Promise(resolve => setTimeout(resolve, this.options.busyRetryMs ?? 2000));
++        if (batch.current) batch.current.phase = 'connecting';
++      }
++    }
++  }
++}
+diff --git a/web/src/components/Layout.tsx b/web/src/components/Layout.tsx
+index 071951e..89646ad 100644
+--- a/web/src/components/Layout.tsx
++++ b/web/src/components/Layout.tsx
+@@ -23,6 +23,7 @@ import {
+ } from "@/components/icons";
+ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+ import { WorkspaceSearch } from "./WorkspaceSearch";
++import { PlaudActivityBar } from "./PlaudActivityBar";
+ import { OnboardingGate } from "./Onboarding";
+ import { Brand } from "@/components/Brand";
+ import { Button } from "@/components/ui/button";
+@@ -277,6 +278,7 @@ export function Layout() {
+             <header className="workspace-bar">
+               <WorkspaceSearch />
+               <div className="workspace-bar-actions">
++                <PlaudActivityBar />
+                 <Button
+                   className="workspace-new"
+                   size="sm"
+@@ -329,14 +331,14 @@ export function Layout() {
+                         notices.map((notice) => (
+                           <DropdownMenu.Item
+                             key={notice.id}
+-                            onSelect={() => { if (notice.recordingId) navigate(`/recording/${notice.recordingId}`); else if (notice.kind === "imported") navigate("/"); }}
++                            onSelect={() => { if (notice.recordingId) navigate(`/recording/${notice.recordingId}`); else if (notice.kind === "import-failed") navigate("/devices"); else if (notice.kind === "imported") navigate("/"); }}
+                           >
+                             <div className="grid min-w-0 gap-0.5">
+-                            <span className={`text-sm ${notice.read ? "" : "font-semibold"} ${notice.kind === "failed" ? "text-destructive" : ""}`}>
+-                              {notice.kind === "transcribed" ? t("Transcript ready") : notice.kind === "failed" ? t("Transcription failed") : t("Recording imported")}
++                            <span className={`text-sm ${notice.read ? "" : "font-semibold"} ${notice.kind === "failed" || notice.kind === "import-failed" ? "text-destructive" : ""}`}>
++                              {notice.kind === "transcribed" ? t("Transcript ready") : notice.kind === "failed" ? t("Transcription failed") : notice.kind === "import-failed" ? t("Plaud import failed") : t("Recording imported")}
+                             </span>
+                             <span className="truncate text-xs text-muted-foreground">
+-                              {notice.kind === "imported" ? "" : notice.title}{notice.kind === "failed" && notice.detail ? `: ${notice.detail}` : ""}
++                              {notice.title}{(notice.kind === "failed" || notice.kind === "import-failed" || notice.kind === "imported") && notice.detail ? `: ${notice.detail}` : ""}
+                             </span>
+                             <span className="text-[11px] text-muted-foreground">{formatDate(notice.at, { dateStyle: "medium", timeStyle: "short" })}</span>
+                             </div>
+diff --git a/web/src/components/PlaudActivityBar.tsx b/web/src/components/PlaudActivityBar.tsx
+new file mode 100644
+index 0000000..cf82e35
+--- /dev/null
++++ b/web/src/components/PlaudActivityBar.tsx
+@@ -0,0 +1,31 @@
++/**
++ * The Plaud status in the top bar of each page: the background import queue (batch progress, the
++ * current recording, its phase and percent), the automatic check of the recorder, and the last
++ * automatic-import error. A click opens the Plaud Device page.
++ */
++import { useEffect, useState } from 'react'
++import { Link } from 'react-router-dom'
++import { AlertCircle, Bluetooth, CheckCircle2, Loader2 } from '@/components/icons'
++import { plaudActivityView, useActivity } from '@/lib/activity'
++import './plaud-activity.css'
++
++export function PlaudActivityBar() {
++  const { plaud, now: polledAt } = useActivity()
++  const [now, setNow] = useState(polledAt)
++  // The poller publishes each second during an import; this clock only hides a finished result.
++  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 2000); return () => window.clearInterval(timer) }, [])
++  const view = plaudActivityView(plaud, Math.max(now, polledAt))
++  if (!view) return null
++  const Icon = view.tone === 'error' ? AlertCircle : view.tone === 'done' ? CheckCircle2 : view.tone === 'busy' || view.tone === 'quiet' ? Loader2 : Bluetooth
++  const label = view.detail ? `${view.text}. ${view.detail}` : view.text
++  return <>
++    <Link to="/devices" className="plaud-activity" data-tone={view.tone} title={label} aria-label={label}>
++      <Icon className={view.tone === 'busy' || view.tone === 'quiet' ? 'animate-spin' : undefined} aria-hidden="true" />
++      <span className="plaud-activity-text">{view.text}</span>
++      {view.percent !== null && <progress className="plaud-activity-meter" max={100} value={view.percent} aria-hidden="true" />}
++    </Link>
++    {view.tone === 'busy' && <span className="plaud-activity-line" data-indeterminate={view.indeterminate} aria-hidden="true">
++      <span style={view.percent !== null ? { width: `${view.percent}%` } : undefined} />
++    </span>}
++  </>
++}
+diff --git a/web/src/components/PlaudImportDialog.tsx b/web/src/components/PlaudImportDialog.tsx
+index 2c3421c..25f44cc 100644
+--- a/web/src/components/PlaudImportDialog.tsx
++++ b/web/src/components/PlaudImportDialog.tsx
+@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
+ import { PlaudDeviceAuthorization } from '@/components/PlaudDeviceAuthorization'
+ import { api, type DeviceRecording } from '@/lib/api'
+ import { getRuntime } from '@/lib/runtime'
++import { plaudProgress, refreshActivity, useActivity } from '@/lib/activity'
+ import { t, tn } from '@/i18n'
+ import './plaud-import.css'
+ 
+@@ -18,11 +19,10 @@ export function PlaudImportDialog({ variant = 'default' }: { variant?: 'default'
+   const [selected, setSelected] = useState<number[]>([])
+   const [filter, setFilter] = useState('all')
+   const [sort, setSort] = useState('device')
+-  const [busy, setBusy] = useState<'loading' | 'importing' | 'restoring' | null>(null)
++  const [busy, setBusy] = useState<'loading' | 'restoring' | null>(null)
+   const [error, setError] = useState('')
+   const [needsAuthorization, setNeedsAuthorization] = useState(false)
+   const [notice, setNotice] = useState('')
+-  const [progress, setProgress] = useState({ current: 0, total: 0, sessionId: 0 })
+   const operation = useRef<AbortController | null>(null)
+   const [cancelling, setCancelling] = useState(false)
+   const keyboard = useRef(false)
+@@ -30,6 +30,19 @@ export function PlaudImportDialog({ variant = 'default' }: { variant?: 'default'
+ 
+   useEffect(() => () => { operation.current?.abort() }, [])
+ 
++  // Imports run in the service's queue: they go on when this window closes. Rows update as they finish.
++  const { plaud } = useActivity()
++  const queue = plaud?.queue ?? null
++  const importing = queue?.state === 'running'
++  const importedCount = queue?.imported.length ?? 0
++  useEffect(() => {
++    if (!queue?.imported.length) return
++    setRows(current => current?.map(item => {
++      const done = queue.imported.find(row => row.sessionId === item.sessionId)
++      return done ? { ...item, recordingId: done.recordingId, retentionState: item.retentionState ?? 'active' } : item
++    }) ?? null)
++  }, [queue?.id, importedCount]) // eslint-disable-line react-hooks/exhaustive-deps
++
+   // Reading the identity file is local, so it costs nothing to check whether this
+   // recorder still needs authorizing before the user hits a failed connect.
+   useEffect(() => {
+@@ -62,36 +75,21 @@ export function PlaudImportDialog({ variant = 'default' }: { variant?: 'default'
+   }
+ 
+   const importSelected = async () => {
+-    if (operation.current || !selected.length) return
+-    const controller = new AbortController()
+-    operation.current = controller
+-    const queue = rows?.filter(row => !row.recordingId && selected.includes(row.sessionId)) ?? []
+-    setBusy('importing'); setError(''); setNotice('')
+-    let completed = 0
++    if (operation.current || importing || !selected.length) return
++    const ids = rows?.filter(row => !row.recordingId && selected.includes(row.sessionId)).map(row => row.sessionId) ?? []
++    if (!ids.length) return
++    setError(''); setNotice('')
+     try {
+-      for (const row of queue) {
+-        controller.signal.throwIfAborted()
+-        setProgress({ current: completed, total: queue.length, sessionId: row.sessionId })
+-        const id = await api.importDeviceRecording(row.sessionId, controller.signal)
+-        controller.signal.throwIfAborted()
+-        completed++
+-        setRows(current => current?.map(item => item.sessionId === row.sessionId ? { ...item, recordingId: id, retentionState: 'active' } : item) ?? null)
+-        setSelected(current => current.filter(value => value !== row.sessionId))
+-        window.dispatchEvent(new CustomEvent('plaud:sync-complete'))
+-      }
+-      setNotice(tn(completed, '{count} recording saved in your vault.', '{count} recordings saved in your vault.'))
++      await api.startDeviceImport(ids)
++      setSelected([]); refreshActivity()
++      setNotice(t('Import started. You can close this window. The bar at the top of each page shows the progress.'))
+     } catch (failure) {
+-      if (!controller.signal.aborted) {
+-        const reason = failure instanceof Error ? failure.message : t('Import failed.')
+-        setError(completed ? t('{count} saved. {reason} Refresh the list before retrying.', { count: completed, reason }) : t('{reason} Refresh the list before retrying.', { reason }))
+-      }
+-    } finally {
+-      if (operation.current === controller) { operation.current = null; setBusy(null) }
++      setError(failure instanceof Error ? failure.message : t('Import failed.'))
+     }
+   }
+ 
+   const cancel = async () => {
+-    if (cancelling || !operation.current) return
++    if (cancelling || (!operation.current && !importing)) return
+     setCancelling(true)
+     try {
+       await api.cancelDeviceOperation()
+@@ -118,6 +116,8 @@ export function PlaudImportDialog({ variant = 'default' }: { variant?: 'default'
+   const allSelected = newRows.length > 0 && newRows.every(row => selected.includes(row.sessionId))
+   const selectedBytes = (rows ?? []).filter(row => selected.includes(row.sessionId) && !row.recordingId).reduce((sum, row) => sum + row.size, 0)
+ 
++  const progress = importing && queue ? plaudProgress(queue) : null
++
+   if (mobile) return <Button asChild variant={variant}><Link to="/devices"><Bluetooth />{t('Get from Plaud')}</Link></Button>
+ 
+   return <Dialog.Root open={open} onOpenChange={value => {
+@@ -157,9 +157,9 @@ export function PlaudImportDialog({ variant = 'default' }: { variant?: 'default'
+           </>}
+         </div>
+         <footer className="plaud-import-footer">
+-          {busy === 'importing' ? <div className="plaud-import-progress" role="status"><Loader2 className="animate-spin" /><span>{t('Importing {current} of {total}', { current: progress.current + 1, total: progress.total })}<small>{t('Recording {id}', { id: progress.sessionId })}</small></span><progress max={progress.total} value={progress.current} aria-label={t('Completed recordings')} /></div>
++          {progress ? <div className="plaud-import-progress" role="status"><Loader2 className="animate-spin" /><span>{t('Importing {current} of {total}', { current: progress.index, total: progress.total })}<small>{progress.sessionId !== null ? t('Recording {id}', { id: progress.sessionId }) : ''}{progress.itemPercent !== null ? ` · ${progress.itemPercent}%` : ` · ${progress.phaseLabel}`}</small></span><progress max={100} value={progress.batchPercent} aria-label={t('Completed recordings')} /></div>
+             : <div className="plaud-import-retention"><ShieldCheck /><span>{selected.length ? t('{count} selected / {size}', { count: selected.length, size: bytesLabel(selectedBytes) }) : t('Originals kept on device')}</span></div>}
+-          {busy ? <Button variant="outline" disabled={cancelling || busy === 'restoring'} onClick={() => void cancel()}>{cancelling ? t('Stopping...') : t('Cancel')}</Button>
++          {busy || importing ? <Button variant="outline" disabled={cancelling || busy === 'restoring'} onClick={() => void cancel()}>{cancelling ? t('Stopping...') : t('Cancel')}</Button>
+             : <Button disabled={!selected.length} onClick={() => void importSelected()}><Download />{selected.length ? t('Import {count}', { count: selected.length }) : t('Import')}</Button>}
+         </footer>
+       </Dialog.Content>
+diff --git a/web/src/components/plaud-activity.css b/web/src/components/plaud-activity.css
+new file mode 100644
+index 0000000..feb8c35
+--- /dev/null
++++ b/web/src/components/plaud-activity.css
+@@ -0,0 +1,35 @@
++/* Plaud status in the top bar (PlaudActivityBar) and the queue panel on the Plaud Device page. */
++.workspace-bar { position: relative; }
++
++.plaud-activity { display: inline-flex; align-items: center; gap: 8px; max-width: 420px; height: 30px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; color: var(--muted-foreground); text-decoration: none; white-space: nowrap; }
++.plaud-activity:hover { color: var(--foreground); background: var(--muted); }
++.plaud-activity:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
++.plaud-activity > svg { width: 14px; height: 14px; flex-shrink: 0; }
++.plaud-activity-text { overflow: hidden; text-overflow: ellipsis; }
++.plaud-activity[data-tone='busy'] { color: var(--foreground); border-color: var(--primary); }
++.plaud-activity[data-tone='done'] { color: var(--foreground); }
++.plaud-activity[data-tone='error'] { color: var(--destructive); border-color: var(--destructive); }
++.plaud-activity-meter { width: 64px; height: 6px; flex-shrink: 0; }
++
++/* A thin line across the bottom of the top bar while an import runs. */
++.plaud-activity-line { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; overflow: hidden; pointer-events: none; }
++.plaud-activity-line > span { display: block; height: 100%; background: var(--primary); }
++.plaud-activity-line[data-indeterminate='true'] > span { width: 30%; opacity: 0.6; }
++
++progress.plaud-activity-meter, progress.plaud-queue-meter { appearance: none; border: 0; border-radius: 3px; background: var(--muted); overflow: hidden; }
++progress.plaud-activity-meter::-webkit-progress-bar, progress.plaud-queue-meter::-webkit-progress-bar { background: var(--muted); border-radius: 3px; }
++progress.plaud-activity-meter::-webkit-progress-value, progress.plaud-queue-meter::-webkit-progress-value { background: var(--primary); border-radius: 3px; }
++progress.plaud-activity-meter::-moz-progress-bar, progress.plaud-queue-meter::-moz-progress-bar { background: var(--primary); }
++
++/* Plaud Device page: the queue panel. */
++.plaud-queue { display: grid; gap: 10px; margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
++.plaud-queue-head { display: flex; align-items: center; gap: 10px; }
++.plaud-queue-head > svg { width: 16px; height: 16px; flex-shrink: 0; }
++.plaud-queue-head > strong { flex: 1; font-size: 13px; }
++.plaud-queue-row { display: grid; gap: 4px; }
++.plaud-queue-row > div { display: flex; justify-content: space-between; gap: 8px; color: var(--muted-foreground); }
++.plaud-queue-row > div > span:first-child { color: var(--foreground); }
++.plaud-queue-meter { width: 100%; height: 8px; }
++.plaud-queue-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; color: var(--muted-foreground); }
++.plaud-queue-list li[data-failed='true'] { color: var(--destructive); }
++.plaud-session-state[data-queued='true'] { color: var(--primary); }
+diff --git a/web/src/i18n/fr.ts b/web/src/i18n/fr.ts
+index 5beffe7..a64f407 100644
+--- a/web/src/i18n/fr.ts
++++ b/web/src/i18n/fr.ts
+@@ -5,7 +5,8 @@ import { devices } from './fr/devices'
+ import { pipeline } from './fr/pipeline'
+ import { library } from './fr/library'
+ import { lmstudio } from './fr/lmstudio'
++import { plaudqueue } from './fr/plaudqueue'
+ import { settings } from './fr/settings'
+ 
+ /** French UI strings, keyed by the English source string. Each area keeps its own file. */
+-export const fr: Record<string, string> = { ...workspace, ...studio, ...documents, ...devices, ...pipeline, ...library, ...lmstudio, ...settings }
++export const fr: Record<string, string> = { ...workspace, ...studio, ...documents, ...devices, ...pipeline, ...library, ...lmstudio, ...settings, ...plaudqueue }
+diff --git a/web/src/i18n/fr/plaudqueue.ts b/web/src/i18n/fr/plaudqueue.ts
+new file mode 100644
+index 0000000..8625c89
+--- /dev/null
++++ b/web/src/i18n/fr/plaudqueue.ts
+@@ -0,0 +1,33 @@
++/** French strings for the background Plaud import queue and the Plaud status in the top bar. */
++export const plaudqueue: Record<string, string> = {
++  'Plaud import failed': 'Échec de l’import Plaud',
++  'Import started. You can close this window. The bar at the top of each page shows the progress.': 'Import lancé. Vous pouvez fermer cette fenêtre. La barre en haut de chaque page indique la progression.',
++  'Deleted from the recorder': 'Supprimé de l’enregistreur',
++  'Waiting for the recorder': 'En attente de l’enregistreur',
++  'Connecting to the recorder': 'Connexion à l’enregistreur',
++  'Downloading': 'Téléchargement',
++  'Saving to the vault': 'Enregistrement dans le coffre',
++  'Deleting from the recorder': 'Suppression de l’enregistreur',
++  'Plaud import {current} of {total}': 'Import Plaud {current} sur {total}',
++  'Automatic import': 'Import automatique',
++  'Checking the recorder': 'Vérification de l’enregistreur',
++  '{done} of {total} MB': '{done} sur {total} Mo',
++  'Plaud import cancelled': 'Import Plaud annulé',
++  '{imported} imported, {failed} failed': '{imported} importés, {failed} en échec',
++  'Automatic import looks for new recordings each minute.': 'L’import automatique cherche de nouveaux enregistrements chaque minute.',
++  'Next try {time}': 'Prochain essai à {time}',
++  'Automatic import failed': 'Échec de l’import automatique',
++  'Plaud checked {time}': 'Plaud vérifié à {time}',
++  'Automatic import on': 'Import automatique activé',
++  '{count} recording imported': '{count} enregistrement importé',
++  '{count} recordings imported': '{count} enregistrements importés',
++  'Importing {percent}%': 'Import {percent} %',
++  'All selected recordings': 'Tous les enregistrements sélectionnés',
++  'Current recording': 'Enregistrement en cours',
++  'Deleted from the recorder only after the vault copy is checked.': 'Supprimé de l’enregistreur seulement après la vérification de la copie dans le coffre.',
++  'Waiting recordings': 'Enregistrements en attente',
++  'Waiting': 'En attente',
++  'You can leave this page. The import goes on in the background, and the bar at the top of each page shows its progress.': 'Vous pouvez quitter cette page. L’import continue en arrière-plan et la barre en haut de chaque page indique sa progression.',
++  '{count} recording saved to your vault, then deleted from the recorder': '{count} enregistrement enregistré dans votre coffre, puis supprimé de l’enregistreur',
++  '{count} recordings saved to your vault, then deleted from the recorder': '{count} enregistrements enregistrés dans votre coffre, puis supprimés de l’enregistreur',
++}
+diff --git a/web/src/lib/activity.ts b/web/src/lib/activity.ts
+index 8703e50..0e06c01 100644
+--- a/web/src/lib/activity.ts
++++ b/web/src/lib/activity.ts
+@@ -3,13 +3,15 @@
+  *
+  * - Polls `/api/jobs?active=1` every 2.5 s while a job is queued or running, every 15 s otherwise.
+  * - When a job ends, fires DATA_CHANGED (lists, counts and pages reload) and adds a notification.
++ * - Also polls the Plaud import queue and automatic import (`/api/plaud/activity`), every 1 s while
++ *   one runs, for the progress bar at the top of each page.
+  * - On the desktop app it also shows progress on the taskbar button and in the tray tooltip, and a
+  *   Windows notification when a transcription ends while OpenPlod is not in front.
+  */
+ import { useSyncExternalStore } from 'react'
+ import { apiUrl, authenticatedHeaders, getRuntime } from '@/lib/runtime'
+-import { displayRecordingName } from '@/lib/api'
+-import { t } from '@/i18n'
++import { displayRecordingName, type PlaudActivity, type PlaudQueueStatus } from '@/lib/api'
++import { formatDate, t, tn } from '@/i18n'
+ 
+ export const DATA_CHANGED = 'openplod:data-changed'
+ 
+@@ -36,7 +38,7 @@ export type ActivityJob = {
+ 
+ export type ActivityNotice = {
+   id: string
+-  kind: 'transcribed' | 'failed' | 'imported'
++  kind: 'transcribed' | 'failed' | 'imported' | 'import-failed'
+   title: string
+   detail?: string
+   recordingId?: string
+@@ -44,12 +46,13 @@ export type ActivityNotice = {
+   read: boolean
+ }
+ 
+-type Snapshot = { jobs: ActivityJob[]; notices: ActivityNotice[]; now: number; loaded: boolean }
++type Snapshot = { jobs: ActivityJob[]; notices: ActivityNotice[]; now: number; loaded: boolean; plaud: PlaudActivity | null }
+ 
+ const NOTICES_KEY = 'openplod.activity.notices'
+ const MAX_NOTICES = 30
+ const FAST_MS = 2500
+ const IDLE_MS = 15000
++const PLAUD_MS = 1000
+ const ACTIVE = new Set(['pending', 'running'])
+ 
+ function readNotices(): ActivityNotice[] {
+@@ -59,12 +62,13 @@ function readNotices(): ActivityNotice[] {
+   } catch { return [] }
+ }
+ 
+-let snapshot: Snapshot = { jobs: [], notices: readNotices(), now: Date.now(), loaded: false }
++let snapshot: Snapshot = { jobs: [], notices: readNotices(), now: Date.now(), loaded: false, plaud: null }
+ const listeners = new Set<() => void>()
+ let previous = new Map<string, ActivityJob['status']>()
+ let started = false
+ let timer: number | null = null
+ let polling = false
++let plaudSeen: { id: string | null; imported: number; failures: number; state: string } | null = null
+ 
+ function publish(next: Partial<Snapshot>) {
+   snapshot = { ...snapshot, ...next }
+@@ -204,7 +208,9 @@ async function poll() {
+       if (payload?.success && Array.isArray(payload.data)) jobs = payload.data as ActivityJob[]
+     }
+   } catch { /* The service may be restarting; the next poll retries. */ }
++  const plaud = getRuntime().mode === 'mobile' ? null : await pollPlaud()
+   polling = false
++  if (plaud) publishPlaud(plaud)
+   if (jobs) {
+     const now = Date.now()
+     let changed = false
+@@ -232,7 +238,110 @@ async function poll() {
+ function schedule() {
+   if (timer !== null) window.clearTimeout(timer)
+   const busy = snapshot.jobs.some(job => ACTIVE.has(job.status))
+-  timer = window.setTimeout(() => void poll(), busy ? FAST_MS : IDLE_MS)
++  timer = window.setTimeout(() => void poll(), plaudBusy(snapshot.plaud) ? PLAUD_MS : busy ? FAST_MS : IDLE_MS)
++}
++
++// ---------------------------------------------------------------------------------------------
++// Plaud import queue and automatic import
++
++async function pollPlaud(): Promise<PlaudActivity | null> {
++  try {
++    const response = await fetch(apiUrl('/plaud/activity'), { headers: authenticatedHeaders(), signal: AbortSignal.timeout(8000) })
++    if (!response.ok) return null
++    const payload = await response.json()
++    return payload?.success && payload.data?.queue ? payload.data as PlaudActivity : null
++  } catch { return null }
++}
++
++/** True while a Bluetooth import or check runs: the poller then asks every second. */
++export function plaudBusy(plaud: PlaudActivity | null): boolean {
++  return !!plaud && (plaud.queue.state === 'running' || !!plaud.automatic?.running)
++}
++
++function publishPlaud(plaud: PlaudActivity) {
++  const queue = plaud.queue
++  const before = plaudSeen
++  plaudSeen = { id: queue.id, imported: queue.imported.length, failures: queue.failures.length, state: queue.state }
++  const notices: ActivityNotice[] = []
++  // Compare with the last poll of the same batch; the first poll after a start only records it.
++  if (before && snapshot.loaded) {
++    const sameBatch = before.id === queue.id
++    const fromImported = sameBatch ? before.imported : 0
++    const fromFailures = sameBatch ? before.failures : 0
++    const now = Date.now()
++    for (const row of queue.imported.slice(fromImported)) {
++      notices.push({ id: `${queue.id}-${row.sessionId}-done`, kind: 'imported', title: t('Session {id}', { id: row.sessionId }), detail: row.deleted ? t('Deleted from the recorder') : undefined, recordingId: row.recordingId, at: now, read: false })
++    }
++    for (const row of queue.failures.slice(fromFailures)) {
++      notices.push({ id: `${queue.id}-${row.sessionId}-failed`, kind: 'import-failed', title: t('Session {id}', { id: row.sessionId }), detail: row.error, at: now, read: false })
++    }
++    if (notices.some(notice => notice.kind === 'imported')) {
++      window.dispatchEvent(new Event(DATA_CHANGED))
++      window.dispatchEvent(new CustomEvent('plaud:sync-complete'))
++    }
++  }
++  publish({ plaud, ...(notices.length ? { notices: [...notices, ...snapshot.notices].slice(0, MAX_NOTICES) } : {}) })
++  for (const notice of notices) void notifyDesktop(notice)
++}
++
++export type PlaudProgress = {
++  /** 1-based number of the current recording in the batch, and the batch size. */
++  index: number
++  total: number
++  sessionId: number | null
++  phaseLabel: string
++  /** Percent of the current recording's bytes, or null when not downloading. */
++  itemPercent: number | null
++  /** Percent of the whole batch, counting the current recording's share. */
++  batchPercent: number
++  bytesDone: number
++  bytesTotal: number
++  remainingSec: number | null
++}
++
++export function plaudPhaseLabel(phase: string | undefined): string {
++  return {
++    waiting: t('Waiting for the recorder'), connecting: t('Connecting to the recorder'), downloading: t('Downloading'),
++    saving: t('Saving to the vault'), deleting: t('Deleting from the recorder'),
++  }[phase ?? ''] ?? t('Connecting to the recorder')
++}
++
++export function plaudProgress(queue: PlaudQueueStatus, now = Date.now()): PlaudProgress {
++  const current = queue.current
++  const itemFraction = current && current.bytesTotal > 0
++    ? current.phase === 'saving' || current.phase === 'deleting' ? 1 : Math.min(1, current.bytesDone / current.bytesTotal) : 0
++  const itemPercent = current?.phase === 'downloading' && current.bytesTotal > 0 ? Math.min(100, Math.round(itemFraction * 100)) : null
++  const total = Math.max(queue.total, 1)
++  const batchPercent = Math.min(100, Math.round((queue.completed + itemFraction) / total * 100))
++  const startedAt = current ? Date.parse(current.startedAt) : NaN
++  const elapsedSec = Number.isFinite(startedAt) ? Math.max(0, (now - startedAt) / 1000) : null
++  const remainingSec = itemPercent !== null && itemPercent >= 3 && itemPercent < 100 && elapsedSec !== null && elapsedSec >= 10
++    ? elapsedSec * (100 - itemPercent) / itemPercent : null
++  return {
++    index: Math.min(queue.completed + (current ? 1 : 0), queue.total) || 1, total: queue.total, sessionId: current?.sessionId ?? null,
++    phaseLabel: plaudPhaseLabel(current?.phase), itemPercent, batchPercent,
++    bytesDone: current?.bytesDone ?? 0, bytesTotal: current?.bytesTotal ?? 0, remainingSec,
++  }
++}
++
++/** One line for the progress bar and the tray, e.g. "Plaud import 2 of 5 · Downloading 42% · about 3 min left". */
++export function plaudStatusText(plaud: PlaudActivity, now = Date.now()): string {
++  const queue = plaud.queue
++  if (queue.state === 'running') {
++    const p = plaudProgress(queue, now)
++    const parts = [t('Plaud import {current} of {total}', { current: p.index, total: p.total }),
++      p.itemPercent !== null ? `${p.phaseLabel} ${p.itemPercent}%` : p.phaseLabel]
++    if (p.remainingSec !== null) parts.push(t('about {span} left', { span: formatSpan(p.remainingSec) }))
++    return parts.join(' · ')
++  }
++  const automatic = plaud.automatic
++  if (automatic?.current) {
++    const c = automatic.current
++    const percent = c.bytesTotal > 0 && c.phase === 'downloading' ? ` ${Math.min(100, Math.round(c.bytesDone / c.bytesTotal * 100))}%` : ''
++    return `${t('Automatic import')} · ${plaudPhaseLabel(c.phase)}${percent}`
++  }
++  if (automatic?.running) return t('Checking the recorder')
++  return ''
+ }
+ 
+ /** Starts the shared poller once (the app layout calls this). */
+@@ -258,20 +367,25 @@ async function syncDesktop(jobs: ActivityJob[], now: number) {
+   if (getRuntime().mode !== 'desktop') return
+   const running = jobs.find(job => job.status === 'running' && !job.dedupeKey)
+   const queued = jobs.filter(job => job.status === 'pending' && !job.dedupeKey).length
++  const plaud = snapshot.plaud
++  const importing = plaud?.queue.state === 'running' ? plaudProgress(plaud.queue, now) : null
+   const progress = running ? jobProgress(running, now) : null
+-  const bar = running ? (progress?.percent !== null && progress?.percent !== undefined ? `normal:${progress.percent}` : 'indeterminate') : queued ? 'indeterminate' : 'none'
++  const bar = importing ? `normal:${importing.batchPercent}`
++    : running ? (progress?.percent !== null && progress?.percent !== undefined ? `normal:${progress.percent}` : 'indeterminate') : queued ? 'indeterminate' : 'none'
+   if (bar !== lastBar) {
+     lastBar = bar
+     try {
+       const { getCurrentWindow, ProgressBarStatus } = await import('@tauri-apps/api/window')
+       await getCurrentWindow().setProgressBar(bar === 'none' ? { status: ProgressBarStatus.None }
+         : bar === 'indeterminate' ? { status: ProgressBarStatus.Indeterminate }
+-        : { status: ProgressBarStatus.Normal, progress: progress?.percent ?? 0 })
++        : { status: ProgressBarStatus.Normal, progress: Number(bar.slice('normal:'.length)) || 0 })
+     } catch { /* Older shells without the permission: no taskbar progress. */ }
+   }
+   let tooltip = 'OpenPlod'
+   if (running) tooltip = `OpenPlod: ${jobTitle(running)}, ${progressText(running, now)}`
+   if (queued) tooltip += running ? `, ${t('{count} queued', { count: queued })}` : `: ${t('{count} queued', { count: queued })}`
++  const plaudLine = plaud ? plaudStatusText(plaud, now) : ''
++  if (plaudLine) tooltip = tooltip === 'OpenPlod' ? `OpenPlod: ${plaudLine}` : `${tooltip}; ${plaudLine}`
+   tooltip = tooltip.length > 120 ? `${tooltip.slice(0, 119)}…` : tooltip
+   if (tooltip !== lastTooltip) {
+     lastTooltip = tooltip
+@@ -288,6 +402,49 @@ async function notifyDesktop(notice: ActivityNotice) {
+     const notification = await import('@tauri-apps/plugin-notification')
+     let granted = await notification.isPermissionGranted()
+     if (!granted) granted = (await notification.requestPermission()) === 'granted'
+-    if (granted) notification.sendNotification({ title: notice.kind === 'failed' ? t('Transcription failed') : t('Transcript ready'), body: notice.kind === 'failed' ? `${notice.title}: ${notice.detail ?? ''}` : notice.title })
++    const title = { failed: t('Transcription failed'), transcribed: t('Transcript ready'), imported: t('Recording imported'), 'import-failed': t('Plaud import failed') }[notice.kind]
++    const failed = notice.kind === 'failed' || notice.kind === 'import-failed'
++    if (granted) notification.sendNotification({ title, body: failed ? `${notice.title}: ${notice.detail ?? ''}` : notice.title })
+   } catch { /* Notifications are optional. */ }
+ }
++
++/** How long the result of a finished batch stays in the bar. */
++const RESULT_MS = 20000
++
++export type PlaudActivityView = { tone: 'busy' | 'quiet' | 'done' | 'error' | 'idle'; text: string; detail: string; percent: number | null; indeterminate: boolean }
++
++/** What the top-bar Plaud status shows (components/PlaudActivityBar). */
++export function plaudActivityView(plaud: PlaudActivity | null, now: number): PlaudActivityView | null {
++  if (!plaud) return null
++  const queue = plaud.queue, automatic = plaud.automatic
++  if (queue.state === 'running') {
++    const p = plaudProgress(queue, now)
++    const bytes = p.bytesTotal > 0 ? ` · ${t('{done} of {total} MB', { done: (p.bytesDone / 1048576).toFixed(1), total: (p.bytesTotal / 1048576).toFixed(1) })}` : ''
++    const detail = `${p.sessionId !== null ? t('Session {id}', { id: p.sessionId }) : ''}${bytes}${queue.waiting.length ? ` · ${t('{count} waiting', { count: queue.waiting.length })}` : ''}`
++    return { tone: 'busy', text: plaudStatusText(plaud, now), detail, percent: p.batchPercent, indeterminate: false }
++  }
++  const finished = queue.finishedAt ? Date.parse(queue.finishedAt) : NaN
++  if (queue.state !== 'idle' && Number.isFinite(finished) && now - finished < RESULT_MS) {
++    const imported = queue.imported.length, failed = queue.failures.length
++    const text = queue.state === 'cancelled' ? t('Plaud import cancelled')
++      : failed ? t('{imported} imported, {failed} failed', { imported, failed })
++      : tn(imported, '{count} recording imported', '{count} recordings imported')
++    return { tone: failed ? 'error' : 'done', text, detail: queue.failures.map(row => `${t('Session {id}', { id: row.sessionId })}: ${row.error}`).join(' / '), percent: null, indeterminate: false }
++  }
++  if (automatic?.current) {
++    const c = automatic.current
++    const percent = c.bytesTotal > 0 ? Math.min(100, Math.round((c.phase === 'saving' ? 1 : c.bytesDone / c.bytesTotal) * 100)) : null
++    return { tone: 'busy', text: plaudStatusText(plaud, now), detail: t('Session {id}', { id: c.sessionId }), percent, indeterminate: percent === null }
++  }
++  if (automatic?.running) return { tone: 'quiet', text: t('Checking the recorder'), detail: t('Automatic import looks for new recordings each minute.'), percent: null, indeterminate: true }
++  if (automatic?.enabled && automatic.error) {
++    const retry = automatic.retryAt ? t('Next try {time}', { time: formatDate(automatic.retryAt, { hour: '2-digit', minute: '2-digit' }) }) : ''
++    return { tone: 'error', text: t('Automatic import failed'), detail: [automatic.error, retry].filter(Boolean).join(' · '), percent: null, indeterminate: false }
++  }
++  if (automatic?.enabled) {
++    const text = automatic.lastChecked ? t('Plaud checked {time}', { time: formatDate(automatic.lastChecked, { hour: '2-digit', minute: '2-digit' }) }) : t('Automatic import on')
++    return { tone: 'idle', text, detail: t('Automatic import looks for new recordings each minute.'), percent: null, indeterminate: false }
++  }
++  return null
++}
++
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index 4e848d2..460f12e 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -439,6 +439,30 @@ export interface AvailableRecording {
+   retentionState: string | null
+ }
+ 
++/** The background Plaud import queue (the service holds it; see src/sync/plaud-import-queue.ts). */
++export type PlaudImportPhase = 'waiting' | 'connecting' | 'downloading' | 'saving' | 'deleting'
++export interface PlaudQueueStatus {
++  id: string | null
++  state: 'idle' | 'running' | 'complete' | 'failed' | 'cancelled'
++  total: number
++  completed: number
++  current: { sessionId: number; deleteAfter: boolean; phase: PlaudImportPhase; bytesDone: number; bytesTotal: number; startedAt: string } | null
++  waiting: { sessionId: number; deleteAfter: boolean }[]
++  imported: { sessionId: number; recordingId: string; added: boolean; deleted: boolean }[]
++  failures: { sessionId: number; error: string }[]
++  startedAt: string | null
++  finishedAt: string | null
++}
++export interface PlaudAutomaticStatus {
++  enabled: boolean
++  running: boolean
++  lastChecked: string | null
++  error: string | null
++  retryAt: string | null
++  current: { sessionId: number; phase: 'downloading' | 'saving'; bytesDone: number; bytesTotal: number } | null
++}
++export interface PlaudActivity { queue: PlaudQueueStatus; automatic: PlaudAutomaticStatus | null }
++
+ export interface DeviceRecording {
+   sessionId: number
+   size: number
+@@ -885,19 +909,16 @@ export const api = {
+     const res = await fetchJSON<ApiEnvelope<DeviceRecording[]>>('/plaud/device-recordings', { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(150000)]) : AbortSignal.timeout(150000) })
+     return res.data
+   },
+-  importDeviceRecording: async (sessionId: number, signal?: AbortSignal): Promise<string> => {
+-    const start = await fetchJSON<ApiEnvelope<{ id: string }>>('/plaud/device-import', {
+-      method: 'POST', body: JSON.stringify({ sessionId, confirm: true }), signal,
++  /** Adds recordings to the service's import queue and returns at once; progress comes from getPlaudActivity. */
++  startDeviceImport: async (sessionIds: number[], options: { deleteAfter?: boolean } = {}): Promise<PlaudQueueStatus> => {
++    const res = await fetchJSON<ApiEnvelope<{ id: string; queue: PlaudQueueStatus }>>('/plaud/device-import', {
++      method: 'POST', body: JSON.stringify({ sessionIds, confirm: true, ...(options.deleteAfter ? { deleteAfter: true } : {}) }), signal: AbortSignal.timeout(15000),
+     })
+-    const deadline = Date.now() + 480000
+-    while (Date.now() < deadline) {
+-      signal?.throwIfAborted()
+-      const job = await fetchJSON<ApiEnvelope<{ state: string; error?: string; result?: { recording: { id: string } } }>>(`/plaud/device-import/${start.data.id}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000) })
+-      if (job.data.state === 'failed') throw new Error(job.data.error || 'Plaud import failed')
+-      if (job.data.state === 'complete' && job.data.result) return job.data.result.recording.id
+-      await new Promise(resolve => window.setTimeout(resolve, 1000))
+-    }
+-    throw new Error('Import status timed out. Check the library before retrying.')
++    return res.data.queue
++  },
++  getPlaudActivity: async (signal?: AbortSignal): Promise<PlaudActivity> => {
++    const res = await fetchJSON<ApiEnvelope<PlaudActivity>>('/plaud/activity', { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000) })
++    return res.data
+   },
+   cancelDeviceOperation: () => fetchJSON('/plaud/device-cancel', { method: 'POST', signal: AbortSignal.timeout(10000) }),
+   /** withoutCopy deletes a recording that is not in the vault; the caller must have warned that it is lost for good. */
+diff --git a/web/src/pages/DesktopPlaud.tsx b/web/src/pages/DesktopPlaud.tsx
+index 5b8914f..41be4a9 100644
+--- a/web/src/pages/DesktopPlaud.tsx
++++ b/web/src/pages/DesktopPlaud.tsx
+@@ -8,9 +8,11 @@ import { DesktopAuthorizations, DesktopImportPreferences } from '@/components/Pl
+ import { PlaudCloudImport } from '@/components/PlaudCloudImport'
+ import { PlaudDeviceAuthorization } from '@/components/PlaudDeviceAuthorization'
+ import { PlaudSystemCheck } from '@/components/PlaudSystemCheck'
+-import { api, type DashboardStats, type DeviceRecording, type PlaudStatus } from '@/lib/api'
++import { api, type DashboardStats, type DeviceRecording, type PlaudQueueStatus, type PlaudStatus } from '@/lib/api'
++import { formatSpan, plaudPhaseLabel, plaudProgress, refreshActivity, useActivity } from '@/lib/activity'
+ import { formatDate, t, tn } from '@/i18n'
+ import './desktop-plaud.css'
++import '@/components/plaud-activity.css'
+ 
+ const sessionDate = (session: DeviceRecording) => formatDate(session.sessionId * 1000, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+ 
+@@ -37,7 +39,13 @@ export function DesktopPlaud() {
+   const active = useRef<AbortController | null>(null)
+   const cancelling = useRef(false)
+   const recordingSection = useRef<HTMLElement>(null)
+-  const busy = phase !== 'idle'
++  // Imports run in the service's queue (they go on when this page closes); its state comes from the shared poller.
++  const { plaud } = useActivity()
++  const queue = plaud?.queue ?? null
++  const queueRunning = queue?.state === 'running'
++  const queueBusy = useRef(false); queueBusy.current = queueRunning
++  const waitingIds = new Set(queue?.state === 'running' ? queue.waiting.map(item => item.sessionId) : [])
++  const busy = phase !== 'idle' || queueRunning
+   const pending = sessions?.filter(session => !session.recordingId) || []
+ 
+   const loadStats = useCallback(() => {
+@@ -50,10 +58,11 @@ export function DesktopPlaud() {
+     return () => { mounted.current = false; active.current?.abort(); window.removeEventListener('plaud:sync-complete', loadStats) }
+   }, [loadStats])
+ 
+-  // automatic: the check made when the page opens. It keeps the last list on screen while it runs,
+-  // and stays quiet when another Bluetooth operation (such as automatic import) holds the recorder.
++  // automatic: the check made when the page opens or an import batch ends. It keeps the last list on
++  // screen while it runs. When another Bluetooth operation (such as automatic import) holds the
++  // recorder, it waits and reads the list again (up to about 30 s), without an error on screen.
+   const scan = async (automatic = false) => {
+-    if (active.current) return
++    if (active.current || queueBusy.current) return
+     const controller = new AbortController(); active.current = controller
+     setPhase('scanning'); setError(''); if (!automatic) setNotice('')
+     try {
+@@ -62,7 +71,15 @@ export function DesktopPlaud() {
+       setStatus(result)
+       if (result.directTransferAvailable) {
+         setPhase('listing')
+-        const files = await api.getDeviceRecordings(controller.signal)
++        let files: DeviceRecording[]
++        for (let attempt = 0; ; attempt++) {
++          try { files = await api.getDeviceRecordings(controller.signal); break }
++          catch (failure) {
++            const held = failure instanceof Error && /already running/i.test(failure.message)
++            if (!automatic || !held || attempt >= 10 || controller.signal.aborted || !mounted.current) throw failure
++            await new Promise(resolve => window.setTimeout(resolve, 3000))
++          }
++        }
+         if (!controller.signal.aborted) { setSessions(files); setCheckedAt(new Date()); setSelected(current => current.filter(id => files.some(file => file.sessionId === id && !file.recordingId))) }
+       } else { setSessions(null); setCheckedAt(null); setSelected([]) }
+     } catch (failure) {
+@@ -75,27 +92,42 @@ export function DesktopPlaud() {
+   const scanOnOpen = useRef(scan); scanOnOpen.current = scan
+   useEffect(() => { void scanOnOpen.current(true) }, [])
+ 
++  // Follow the service's queue: mark rows as they import, and read the recorder again when a batch ends.
++  const seenBatch = useRef<{ id: string | null; state: string } | null>(null)
++  const importedCount = queue?.imported.length ?? 0
++  useEffect(() => {
++    if (!queue) return
++    if (queue.imported.length) setSessions(current => current?.flatMap(item => {
++      const done = queue.imported.find(row => row.sessionId === item.sessionId)
++      if (!done) return [item]
++      return done.deleted ? [] : [{ ...item, recordingId: done.recordingId, retentionState: item.retentionState ?? 'active' }]
++    }) ?? null)
++  }, [queue?.id, importedCount]) // eslint-disable-line react-hooks/exhaustive-deps
++  useEffect(() => {
++    if (!queue) return
++    const before = seenBatch.current
++    seenBatch.current = { id: queue.id, state: queue.state }
++    if (before?.state === 'running' && queue.state !== 'running' && before.id === queue.id) {
++      const imported = queue.imported.length, deleted = queue.imported.filter(row => row.deleted).length
++      if (queue.state === 'cancelled') setNotice(t('Operation cancelled. Recordings already saved remain in the vault.'))
++      else if (queue.failures.length) setError(queue.failures.map(row => `${t('Session {id}', { id: row.sessionId })}: ${row.error}`).join(' / '))
++      else setNotice(deleted ? tn(deleted, '{count} recording saved to your vault, then deleted from the recorder', '{count} recordings saved to your vault, then deleted from the recorder')
++        : tn(imported, '{count} recording saved to your vault', '{count} recordings saved to your vault'))
++      // Give the service a moment to close the import's Bluetooth connection, then read the list.
++      window.setTimeout(() => { if (mounted.current) void scanOnOpen.current(true) }, 2000)
++    }
++  }, [queue?.id, queue?.state]) // eslint-disable-line react-hooks/exhaustive-deps
++
+   const download = async () => {
+-    if (active.current || !confirmation?.length) return
++    if (!confirmation?.length) return
+     const items = confirmation
+-    const controller = new AbortController(); active.current = controller
+-    setConfirmation(null); setPhase('downloading'); setError(''); setNotice('')
+-    let saved = 0
++    setConfirmation(null); setError(''); setNotice('')
+     try {
+-      for (const session of items) {
+-        controller.signal.throwIfAborted(); setDownloading(session.sessionId)
+-        const id = await api.importDeviceRecording(session.sessionId, controller.signal)
+-        if (controller.signal.aborted) return
+-        saved++
+-        setSessions(current => current?.map(item => item.sessionId === session.sessionId ? { ...item, recordingId: id, retentionState: 'active' } : item) ?? null)
+-        setSelected(current => current.filter(value => value !== session.sessionId))
+-        setNotice(tn(saved, '{count} recording saved to your vault', '{count} recordings saved to your vault'))
+-        window.dispatchEvent(new CustomEvent('plaud:sync-complete'))
+-      }
++      await api.startDeviceImport(items.map(session => session.sessionId))
++      setSelected(current => current.filter(id => !items.some(session => session.sessionId === id)))
++      refreshActivity()
+     } catch (failure) {
+-      if (mounted.current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : t('Download failed'))
+-    } finally {
+-      if (active.current === controller && !cancelling.current) { active.current = null; if (mounted.current) { setPhase('idle'); setDownloading(null) } }
++      if (mounted.current) setError(failure instanceof Error ? failure.message : t('Download failed'))
+     }
+   }
+   // verified: an imported recording; the service checks the vault copy first.
+@@ -104,17 +136,16 @@ export function DesktopPlaud() {
+   const removeFromDevice = async (mode: DeleteMode) => {
+     if (active.current || !deleteConfirmation) return
+     const session = deleteConfirmation
++    if (mode === 'importFirst') {
++      // The service imports, then deletes only after that import succeeded (and verifies the copy).
++      setDeleteConfirmation(null); setError(''); setNotice('')
++      try { await api.startDeviceImport([session.sessionId], { deleteAfter: true }); refreshActivity() }
++      catch (failure) { if (mounted.current) setError(failure instanceof Error ? failure.message : t('Delete from the recorder failed')) }
++      return
++    }
+     const controller = new AbortController(); active.current = controller
+     setDeleteConfirmation(null); setError(''); setNotice(''); setDownloading(session.sessionId)
+     try {
+-      if (mode === 'importFirst') {
+-        setPhase('downloading')
+-        const id = await api.importDeviceRecording(session.sessionId, controller.signal)
+-        if (controller.signal.aborted) return
+-        setSessions(current => current?.map(item => item.sessionId === session.sessionId ? { ...item, recordingId: id, retentionState: 'active' } : item) ?? null)
+-        setSelected(current => current.filter(value => value !== session.sessionId))
+-        window.dispatchEvent(new CustomEvent('plaud:sync-complete'))
+-      }
+       setPhase('deleting')
+       const result = await api.deleteDeviceRecording(session.sessionId, controller.signal, { withoutCopy: mode === 'withoutCopy' })
+       if (controller.signal.aborted) return
+@@ -122,7 +153,6 @@ export function DesktopPlaud() {
+       setSelected(current => current.filter(value => value !== session.sessionId))
+       setNotice(!result.deleted ? t('That recording was already gone from the recorder.')
+         : mode === 'withoutCopy' ? t('Deleted from the recorder. No copy was saved.')
+-        : mode === 'importFirst' ? t('Saved to your vault, then deleted from the recorder.')
+         : t('Deleted from the recorder. The vault copy is kept.'))
+     } catch (failure) {
+       if (mounted.current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : t('Delete from the recorder failed'))
+@@ -140,7 +170,7 @@ export function DesktopPlaud() {
+   }
+ 
+   const access = sessions !== null
+-  const statusLabel = phase === 'cancelling' ? t('Cancelling') : phase === 'scanning' ? t('Searching nearby') : phase === 'listing' ? t('Reading device') : phase === 'downloading' ? t('Importing audio') : phase === 'deleting' ? t('Deleting from recorder') : access ? t('Access verified') : status?.deviceDetected ? t('Device detected') : status ? t('Not detected') : t('Not connected')
++  const statusLabel = queueRunning && phase === 'idle' ? plaudPhaseLabel(queue?.current?.phase) : phase === 'cancelling' ? t('Cancelling') : phase === 'scanning' ? t('Searching nearby') : phase === 'listing' ? t('Reading device') : phase === 'downloading' ? t('Importing audio') : phase === 'deleting' ? t('Deleting from recorder') : access ? t('Access verified') : status?.deviceDetected ? t('Device detected') : status ? t('Not detected') : t('Not connected')
+   const states = [
+     { icon: Radio, name: t('Bluetooth discovery'), value: status ? status.deviceDetected ? t('Detected') : t('Not detected') : phase === 'scanning' ? t('Searching') : t('Not checked'), ok: !!status?.deviceDetected },
+     { icon: Bluetooth, name: t('Bluetooth connection'), value: access || status?.connectionVerified ? t('Verified') : t('Not verified'), ok: access || !!status?.connectionVerified },
+@@ -176,13 +206,13 @@ export function DesktopPlaud() {
+             <div className="plaud-session-list">{sessions.map(session => <div className="plaud-session" key={session.sessionId}>
+               <input type="checkbox" aria-label={t('Select recording {id}', { id: session.sessionId })} disabled={busy || !!session.recordingId} checked={selected.includes(session.sessionId)} onChange={event => setSelected(current => event.target.checked ? [...current, session.sessionId] : current.filter(id => id !== session.sessionId))} />
+               <FileAudio /><div className="plaud-session-name"><strong>{sessionDate(session)}</strong><small>{t('Session {id}', { id: session.sessionId })}</small></div><span className="plaud-session-size">{t('{value} KB', { value: Math.round(session.size / 1024) })}</span>
+-              <span className="plaud-session-state" data-imported={!!session.recordingId}>{session.retentionState === 'trash' ? t('In Trash') : session.recordingId ? t('Imported') : t('New')}</span>
++              <span className="plaud-session-state" data-imported={!!session.recordingId} data-queued={queueRunning && (waitingIds.has(session.sessionId) || queue?.current?.sessionId === session.sessionId)}>{queueRunning && queue?.current?.sessionId === session.sessionId ? (queue.current.phase === 'downloading' && queue.current.bytesTotal > 0 ? t('Importing {percent}%', { percent: Math.round(queue.current.bytesDone / queue.current.bytesTotal * 100) }) : plaudPhaseLabel(queue.current.phase)) : waitingIds.has(session.sessionId) ? t('Queued') : session.retentionState === 'trash' ? t('In Trash') : session.recordingId ? t('Imported') : t('New')}</span>
+               {session.recordingId ? <><Button asChild variant="ghost" size="icon"><Link title={t('Open recording')} aria-label={t('Open recording {id}', { id: session.sessionId })} to={`/recording/${session.recordingId}`}><FolderOpen /></Link></Button>
+-                {session.retentionState === 'active' && <IconButton label={t('Delete recording {id} from the recorder', { id: session.sessionId })} disabled={busy} onClick={() => setDeleteConfirmation(session)}>{phase === 'deleting' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Trash2 />}</IconButton>}</> : <><IconButton label={t('Import recording {id}', { id: session.sessionId })} disabled={busy} onClick={() => setConfirmation([session])}>{phase === 'downloading' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Download />}</IconButton>
++                {session.retentionState === 'active' && <IconButton label={t('Delete recording {id} from the recorder', { id: session.sessionId })} disabled={busy} onClick={() => setDeleteConfirmation(session)}>{phase === 'deleting' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Trash2 />}</IconButton>}</> : <><IconButton label={t('Import recording {id}', { id: session.sessionId })} disabled={busy} onClick={() => setConfirmation([session])}>{queueRunning && queue?.current?.sessionId === session.sessionId ? <Loader2 className="animate-spin" /> : <Download />}</IconButton>
+                 <IconButton label={t('Delete recording {id} from the recorder', { id: session.sessionId })} disabled={busy} onClick={() => setDeleteConfirmation(session)}>{phase === 'deleting' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Trash2 />}</IconButton></>}
+             </div>)}</div>
+           </>}
+-        {phase === 'downloading' && <div className="plaud-import-progress" role="status"><Loader2 className="animate-spin" /><span>{t('Importing session {id}', { id: downloading ?? '' })}</span><Button variant="ghost" size="sm" onClick={() => void cancel()}><X />{t('Cancel')}</Button></div>}
++        {queue && queue.state === 'running' && <PlaudQueuePanel queue={queue} onCancel={() => void cancel()} cancelling={phase === 'cancelling'} />}
+       </section>
+       <div className="plaud-vault-column">
+         <section className="plaud-vault-summary" aria-label={t('Saved recordings')}><header className="plaud-section-heading"><span className="plaud-section-icon"><HardDrive /></span><div><h2>{t('Saved recordings')}</h2><p>{t('Stored in your desktop vault')}</p></div><IconButton asChild label={t('Open saved recordings')}><Link to="/recordings"><FolderOpen /></Link></IconButton></header>
+@@ -205,3 +235,23 @@ export function DesktopPlaud() {
+     </NoteDialog>)}
+   </div>
+ }
++
++/** The service's import queue: the whole batch, the current recording and the waiting ones. */
++function PlaudQueuePanel({ queue, onCancel, cancelling }: { queue: PlaudQueueStatus; onCancel: () => void; cancelling: boolean }) {
++  const p = plaudProgress(queue)
++  const date = (sessionId: number) => formatDate(sessionId * 1000, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
++  const mb = (bytes: number) => (bytes / 1048576).toFixed(1)
++  return <div className="plaud-queue" role="status" aria-live="polite">
++    <div className="plaud-queue-head"><Loader2 className="animate-spin" /><strong>{t('Plaud import {current} of {total}', { current: p.index, total: p.total })}</strong>
++      <Button variant="ghost" size="sm" disabled={cancelling} onClick={onCancel}><X />{cancelling ? t('Stopping...') : t('Cancel')}</Button></div>
++    <div className="plaud-queue-row"><div><span>{t('All selected recordings')}</span><span>{p.batchPercent}%</span></div>
++      <progress className="plaud-queue-meter" max={100} value={p.batchPercent} aria-label={t('All selected recordings')} /></div>
++    {queue.current && <div className="plaud-queue-row"><div><span>{date(queue.current.sessionId)} · {p.phaseLabel}</span>
++      <span>{p.bytesTotal > 0 ? t('{done} of {total} MB', { done: mb(p.bytesDone), total: mb(p.bytesTotal) }) : ''}{p.remainingSec !== null ? ` · ${t('about {span} left', { span: formatSpan(p.remainingSec) })}` : ''}</span></div>
++      <progress className="plaud-queue-meter" max={100} value={p.itemPercent ?? (queue.current.phase === 'saving' || queue.current.phase === 'deleting' ? 100 : 0)} aria-label={t('Current recording')} /></div>}
++    {queue.current?.deleteAfter && <p className="plaud-muted">{t('Deleted from the recorder only after the vault copy is checked.')}</p>}
++    {queue.waiting.length > 0 && <ul className="plaud-queue-list" aria-label={t('Waiting recordings')}>{queue.waiting.map(item => <li key={item.sessionId}>{t('Waiting')}: {date(item.sessionId)}</li>)}</ul>}
++    {queue.failures.length > 0 && <ul className="plaud-queue-list">{queue.failures.map(row => <li key={row.sessionId} data-failed="true">{date(row.sessionId)}: {row.error}</li>)}</ul>}
++    <p className="plaud-muted">{t('You can leave this page. The import goes on in the background, and the bar at the top of each page shows its progress.')}</p>
++  </div>
++}
