@@ -1,0 +1,170 @@
+Subject: [PATCH] Delete the update installers left in the temp folder
+
+tauri-plugin-updater writes each update to %TEMP%\<App>-<version>-updater-<random>\ as
+<App>-<version>-installer.exe, starts it and closes the app. It keeps the folder (tempdir().keep())
+and the app exits before the installer file is removed, so each update left about 100 MB in the
+temp folder. Ten seconds after start-up, OpenPlod now removes those folders: for this version or an
+older one (the install succeeded), and for a newer version after 7 days (an install that did not
+finish). It removes a folder only when every entry is an installer file with the expected name, and
+never follows a link. Unit tests: src-tauri/src/updater_cleanup.rs (run in the auto-build).
+---
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index c81dfe8..3d82330 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -7,6 +7,8 @@ mod desktop_exports;
+ mod tray;
+ #[cfg(desktop)]
+ mod reveal;
++#[cfg(desktop)]
++mod updater_cleanup;
+ 
+ #[cfg(desktop)]
+ use std::{fs, net::UdpSocket, path::PathBuf};
+@@ -207,6 +209,9 @@ pub fn run() {
+       start_service(app)?;
+       #[cfg(desktop)]
+       tray::create(app)?;
++      // Delete the installers that earlier updates left in the temp folder.
++      #[cfg(desktop)]
++      updater_cleanup::start(app.package_info().name.clone(), app.package_info().version.to_string());
+ 
+       #[cfg(mobile)]
+       app.manage(RuntimeInfo {
+diff --git a/src-tauri/src/updater_cleanup.rs b/src-tauri/src/updater_cleanup.rs
+new file mode 100644
+index 0000000..5524bc5
+--- /dev/null
++++ b/src-tauri/src/updater_cleanup.rs
+@@ -0,0 +1,131 @@
++//! Deletes the installers that the updater leaves in the temp folder.
++//!
++//! tauri-plugin-updater writes each update to `%TEMP%\<App>-<version>-updater-<random>\` as
++//! `<App>-<version>-installer.exe`, starts it and closes the app. It keeps the folder, and the
++//! app exits before the file can be removed, so every update left about 100 MB behind.
++//!
++//! At start-up (after a short wait, so the installer process has closed) this removes:
++//! - folders for this version or an older one: that install succeeded;
++//! - folders for a newer version that are more than 7 days old: that install did not finish.
++//! A folder is touched only when every entry in it is an installer file with the expected name.
++
++use std::fs;
++use std::path::Path;
++use std::time::{Duration, SystemTime};
++
++const FAILED_INSTALL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
++
++/// Major, minor and patch of a version like "1.1.17" (anything after a '-' or '+' is ignored).
++fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
++  let core = text.split(['-', '+']).next()?;
++  let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
++  let version = (parts.next()??, parts.next()??, parts.next()??);
++  if parts.next().is_some() { return None; }
++  Some(version)
++}
++
++/// The version in an updater folder name `<app>-<version>-updater-<random>`, if the name has that form.
++fn folder_version<'a>(app: &str, name: &'a str) -> Option<&'a str> {
++  let rest = name.strip_prefix(app)?.strip_prefix('-')?;
++  let end = rest.find("-updater-")?;
++  let version = &rest[..end];
++  parse_version(version).map(|_| version)
++}
++
++/// True when every entry is an installer file `<app>-<version>-installer*.exe|.msi`.
++fn only_installers(app: &str, version: &str, folder: &Path) -> bool {
++  let prefix = format!("{app}-{version}-installer").to_lowercase();
++  let Ok(entries) = fs::read_dir(folder) else { return false };
++  for entry in entries {
++    let Ok(entry) = entry else { return false };
++    let Ok(kind) = entry.file_type() else { return false };
++    let name = entry.file_name().to_string_lossy().to_lowercase();
++    if !kind.is_file() || !name.starts_with(&prefix) || !(name.ends_with(".exe") || name.ends_with(".msi")) { return false; }
++  }
++  true
++}
++
++/// Whether to remove an updater folder of `folder_version` when the app runs `running`.
++fn should_remove(folder_version: (u64, u64, u64), running: (u64, u64, u64), age: Option<Duration>) -> bool {
++  folder_version <= running || age.is_some_and(|age| age >= FAILED_INSTALL_AGE)
++}
++
++/// Removes finished updater folders under `temp`. Returns the names of the folders it removed.
++pub fn clean(temp: &Path, app: &str, running_version: &str, now: SystemTime) -> Vec<String> {
++  let Some(running) = parse_version(running_version) else { return Vec::new() };
++  let Ok(entries) = fs::read_dir(temp) else { return Vec::new() };
++  let mut removed = Vec::new();
++  for entry in entries.flatten() {
++    let name = entry.file_name().to_string_lossy().to_string();
++    let Some(version) = folder_version(app, &name) else { continue };
++    let Some(parsed) = parse_version(version) else { continue };
++    let path = entry.path();
++    // A link or junction is never followed or removed.
++    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
++    if !meta.is_dir() { continue; }
++    let age = meta.modified().ok().and_then(|modified| now.duration_since(modified).ok());
++    if !should_remove(parsed, running, age) || !only_installers(app, version, &path) { continue; }
++    // Files first, then the empty folder; a file still in use (installer running) stops it until next start.
++    let files_removed = fs::read_dir(&path).map(|files| files.flatten().all(|file| fs::remove_file(file.path()).is_ok())).unwrap_or(false);
++    if files_removed && fs::remove_dir(&path).is_ok() { removed.push(name); }
++  }
++  removed
++}
++
++/// Starts the cleanup in the background, a few seconds after start-up.
++pub fn start(app_name: String, running_version: String) {
++  std::thread::spawn(move || {
++    std::thread::sleep(Duration::from_secs(10));
++    let removed = clean(&std::env::temp_dir(), &app_name, &running_version, SystemTime::now());
++    for name in removed { log::info!("Removed the update installer folder {name} from the temp folder"); }
++  });
++}
++
++#[cfg(test)]
++mod tests {
++  use super::*;
++
++  fn folder(temp: &Path, name: &str, files: &[&str]) {
++    let path = temp.join(name);
++    fs::create_dir_all(&path).unwrap();
++    for file in files { fs::write(path.join(file), b"installer").unwrap(); }
++  }
++
++  #[test]
++  fn versions_and_names() {
++    assert_eq!(parse_version("1.1.17"), Some((1, 1, 17)));
++    assert_eq!(parse_version("1.2.0-beta.1"), Some((1, 2, 0)));
++    assert_eq!(parse_version("1.1"), None);
++    assert_eq!(folder_version("OpenPlod", "OpenPlod-1.1.17-updater-Ab12Cd"), Some("1.1.17"));
++    assert_eq!(folder_version("OpenPlod", "OpenPlodX-1.1.17-updater-Ab12Cd"), None);
++    assert_eq!(folder_version("OpenPlod", "OpenPlod-latest-updater-Ab12Cd"), None);
++    assert_eq!(folder_version("OpenPlod", "ferdium-updater"), None);
++  }
++
++  #[test]
++  fn removes_finished_installs_and_keeps_everything_else() {
++    let temp = std::env::temp_dir().join(format!("openplod-cleanup-test-{}", std::process::id()));
++    let _ = fs::remove_dir_all(&temp);
++    fs::create_dir_all(&temp).unwrap();
++    folder(&temp, "OpenPlod-1.1.16-updater-aaaa", &["OpenPlod-1.1.16-installer.exe"]);
++    folder(&temp, "OpenPlod-1.1.18-updater-bbbb", &["OpenPlod-1.1.18-installer.exe"]);
++    folder(&temp, "OpenPlod-1.1.19-updater-cccc", &["OpenPlod-1.1.19-installer.exe"]);
++    folder(&temp, "OpenPlod-1.1.15-updater-dddd", &["OpenPlod-1.1.15-installer.exe", "notes.txt"]);
++    folder(&temp, "OtherApp-1.0.0-updater-eeee", &["OtherApp-1.0.0-installer.exe"]);
++    folder(&temp, "OpenPlod-1.1.14-updater-ffff", &[]);
++
++    let mut removed = clean(&temp, "OpenPlod", "1.1.18", SystemTime::now());
++    removed.sort();
++    // Older and same version go; an empty leftover folder goes too.
++    assert_eq!(removed, vec!["OpenPlod-1.1.14-updater-ffff", "OpenPlod-1.1.16-updater-aaaa", "OpenPlod-1.1.18-updater-bbbb"]);
++    // A newer version (install not done yet), a folder with another file, and another app stay.
++    assert!(temp.join("OpenPlod-1.1.19-updater-cccc").exists());
++    assert!(temp.join("OpenPlod-1.1.15-updater-dddd").join("notes.txt").exists());
++    assert!(temp.join("OtherApp-1.0.0-updater-eeee").exists());
++
++    // Eight days later the unfinished newer install goes too.
++    let later = SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60);
++    assert_eq!(clean(&temp, "OpenPlod", "1.1.18", later), vec!["OpenPlod-1.1.19-updater-cccc"]);
++    fs::remove_dir_all(&temp).unwrap();
++  }
++}

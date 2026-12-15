@@ -26,6 +26,8 @@ What each build changes compared with official OpenPlod:
   - Settings in sections (General, Recording & import, Transcription, AI models, Storage & backup, Advanced) that save as you change them, with Auto-transcribe and Auto-summarize in one place
   - Ask AI with a local model (LM Studio, Ollama): no consent box, questions from a recording's preview are sent at once, and up to 5 minutes per answer
   - Plaud imports in a background queue: leaving the Plaud Device page or closing the window does not stop an import, and "Import, then delete" deletes only after that recording imported; a bar at the top of each page (and the taskbar button and tray tooltip) shows the batch, the current recording's percent and time left, automatic-import checks and its last error
+  - the installers that updates leave in the temp folder (`OpenPlod-<version>-updater-…`, about 100 MB each) are deleted at the next start once that version is installed, and after 7 days if the install did not finish
+  - a new icon: a ring of blue sound bars around a dot (desktop, taskbar, tray, installer, sidebar)
   - fixed recording times in one upstream test ("recurring topics"), which failed at random (test change only)
   - React Router 7: the build upgrades react-router and react-router-dom to 7.18.3 or later (6.x has a high advisory, GHSA-x8j4-g9rr-8j87), and the patch removes the version 6 `future` prop
 - **Updater**: points at this repository and trusts only this repository's signing key.

@@ -203,6 +203,14 @@ jobs:
           bun x tauri build --target x86_64-pc-windows-msvc --config src-tauri/tauri.release.conf.json --bundles nsis
           if ($LASTEXITCODE) { throw 'Build failed' }
 
+      - name: Rust unit tests (update installer cleanup)
+        # Runs after the build so it reuses the compiled dependencies. A failure stops the run before publish.
+        if: steps.plan.outputs.changed == 'true'
+        working-directory: openplod
+        run: |
+          cargo test --release --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml --lib updater_cleanup
+          if ($LASTEXITCODE) { throw 'Rust unit tests failed' }
+
       - name: Scan the build for credentials and collect release files
         if: steps.plan.outputs.changed == 'true'
         working-directory: openplod
