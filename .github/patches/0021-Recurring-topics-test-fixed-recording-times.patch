@@ -1,0 +1,26 @@
+Subject: [PATCH] Recurring topics test: fixed recording times
+
+The upstream test "recurring topics come from tags and shared words" failed at random (builds of
+2026-11-22 and 2026-12-15). The topic label is the newest recording's spelling of a tag, and the
+test gave its "Hiring" and "hiring" recordings the same "now". When the clock moved 1 ms between
+them, "hiring" was the newest and the label was "hiring". The test now gives the two recordings
+fixed times, one and two hours ago. Test change only; the app does not change.
+---
+diff --git a/src/knowledge/suggestions.test.ts b/src/knowledge/suggestions.test.ts
+index 05650b2..1c93301 100644
+--- a/src/knowledge/suggestions.test.ts
++++ b/src/knowledge/suggestions.test.ts
+@@ -36,8 +36,11 @@ test('recording suggestions are reviewable and never change the recording (KB-05
+ });
+ 
+ test('recurring topics come from tags and shared words across recent recordings only', () => {
+-  addRecording(database, { text: 'The hiring pipeline for engineers is slow.', tags: ['Hiring'] });
+-  addRecording(database, { text: 'We discussed the hiring pipeline again.', tags: ['hiring'] });
++  // The label is the newest recording's spelling of the tag. Fixed times keep that order: with
++  // "now" for both, a 1 ms clock tick made "hiring" the newest and the test failed at random.
++  const hour = 3600000;
++  addRecording(database, { text: 'The hiring pipeline for engineers is slow.', recordedAt: new Date(Date.now() - hour).toISOString(), tags: ['Hiring'] });
++  addRecording(database, { text: 'We discussed the hiring pipeline again.', recordedAt: new Date(Date.now() - 2 * hour).toISOString(), tags: ['hiring'] });
+   addRecording(database, { text: 'Lunch menu and hiring.', recordedAt: '2020-01-01T00:00:00Z', tags: ['Hiring'] });
+   const { topics, recordingCount } = service(provider('{}')).topics({ days: '30' });
+   expect(recordingCount).toBe(2);
