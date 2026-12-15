@@ -1,0 +1,37 @@
+Subject: [PATCH] One OpenPlod at a time
+
+Each start of openplod.exe opened another copy. The official Tauri single-instance plugin
+(tauri-plugin-single-instance 2.5.5, tauri-apps/plugins-workspace) is now registered first: a second
+start finds the first copy by a named Windows mutex, asks it to show its window (from the tray too),
+and exits while plugins start, before any window or the background service. The forwarded start
+arguments are ignored. Reviewed: the Windows code uses a local mutex and a hidden message window only,
+with no network access and no files.
+---
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index b805d1b..9223cf8 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -34,3 +34,5 @@ tempfile = "3"
+ tauri-plugin-updater = "2"
+ # Windows notification when a transcription finishes while OpenPlod is in the background.
+ tauri-plugin-notification = "2"
++# One OpenPlod at a time: a second start brings the open window to the front and exits.
++tauri-plugin-single-instance = "2.5.5"
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 3d82330..435f0c1 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -200,7 +200,12 @@ fn start_service(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+ 
+ #[cfg_attr(mobile, tauri::mobile_entry_point)]
+ pub fn run() {
+-  let builder = tauri::Builder::default()
++  let builder = tauri::Builder::default();
++  // One OpenPlod at a time. Registered first: a second copy exits while plugins start, before
++  // any window or the background service. Its arguments are ignored; the open window comes to the front.
++  #[cfg(desktop)]
++  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main_window(app)));
++  let builder = builder
+     .plugin(plaud::init())
+     .plugin(tauri_plugin_log::Builder::default().level(log::LevelFilter::Info).build())
+     .plugin(tauri_plugin_shell::init())

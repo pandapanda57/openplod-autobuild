@@ -1,0 +1,187 @@
+Subject: [PATCH] Delete from the recorder when the vault copy is in Trash
+
+A recording whose vault copy was in Trash showed "In Trash" on the Plaud Device page with no delete
+button, and the check refused it ("Restore it before deleting the recorder copy"). Trash keeps every
+file, so the same check can run: the row now has the delete button, the dialog says that the vault
+copy is in Trash and that emptying Trash then removes the last copy, and the page sends
+fromTrash: true. Only with that flag does verifyVaultCopy accept a copy in Trash; all its file
+checks still run, and other callers keep the old rule (desktop app only, as before).
+---
+diff --git a/src/api/plaud.ts b/src/api/plaud.ts
+index 61c0b63..93f4a32 100644
+--- a/src/api/plaud.ts
++++ b/src/api/plaud.ts
+@@ -148,15 +148,17 @@ app.post('/device-delete', async c => {
+   // or MCP using OPENPLOD_API_TOKEN, or a port-forwarded client that merely looks local.
+   const caller = principalOf(c)?.kind;
+   if (!localOwner(c) || (caller !== 'desktop' && caller !== 'open')) return c.json({ success: false, error: 'Deleting from the recorder must happen in the OpenPlod desktop app.' }, 403);
+-  let body: { sessionId?: unknown; confirm?: unknown; withoutCopy?: unknown; confirmPermanentLoss?: unknown };
++  let body: { sessionId?: unknown; confirm?: unknown; withoutCopy?: unknown; confirmPermanentLoss?: unknown; fromTrash?: unknown };
+   try { body = await c.req.json(); } catch { body = {}; }
+   if (body.confirm !== true || !Number.isSafeInteger(body.sessionId)) return c.json({ success: false, error: 'A session ID and delete confirmation are required' }, 400);
+   // Deleting a recording that is not in the vault needs its own, separate confirmation.
+   const withoutCopy = body.withoutCopy === true;
+   if (withoutCopy && body.confirmPermanentLoss !== true) return c.json({ success: false, error: 'Deleting without a saved copy needs confirmation that the audio will be lost' }, 400);
++  // A vault copy in Trash is accepted only when the page says so, after its own warning.
++  const allowTrash = body.fromTrash === true;
+   if (plaudImports.busy()) return c.json({ success: false, error: 'A Plaud import is running. Delete after it finishes.' }, 409);
+   try {
+-    const result = await deleteDirectPlaudRecording(body.sessionId as number, findVaultRecording, { withoutCopy });
++    const result = await deleteDirectPlaudRecording(body.sessionId as number, findVaultRecording, { withoutCopy, allowTrash });
+     return c.json({ success: true, data: result });
+   } catch (error) {
+     return c.json({ success: false, error: error instanceof Error ? error.message : 'Delete from the recorder failed' }, 409);
+diff --git a/src/sync/plaud-delete.test.ts b/src/sync/plaud-delete.test.ts
+index 238ce32..ed003f3 100644
+--- a/src/sync/plaud-delete.test.ts
++++ b/src/sync/plaud-delete.test.ts
+@@ -56,6 +56,15 @@ test('a whole, active vault copy passes verification', async () => {
+   await verifyVaultCopy({ serial, session, recording, libraryDirectory: library });
+ });
+ 
++test('a whole vault copy in Trash passes only when the caller allows Trash', async () => {
++  const trashed = { ...recording, retentionState: 'trash' };
++  await expect(verifyVaultCopy({ serial, session, recording: trashed, libraryDirectory: library })).rejects.toThrow('Trash');
++  await verifyVaultCopy({ serial, session, recording: trashed, libraryDirectory: library, allowTrash: true });
++  // Any other state (a copy being removed) stays refused, and the file checks still run in Trash.
++  await expect(verifyVaultCopy({ serial, session, recording: { ...recording, retentionState: 'purging' }, libraryDirectory: library, allowTrash: true })).rejects.toThrow('Trash');
++  await expect(verifyVaultCopy({ serial, session: { ...session, size: 7 }, recording: trashed, libraryDirectory: library, allowTrash: true })).rejects.toThrow('vault copy has 6');
++});
++
+ test('verification refuses anything short of a whole vault copy', async () => {
+   const check = (changes: Partial<{ recording: VaultRecording | undefined; size: number; serial: string }>) =>
+     verifyVaultCopy({ serial: changes.serial ?? serial, session: { ...session, size: changes.size ?? session.size },
+diff --git a/src/sync/plaud-delete.ts b/src/sync/plaud-delete.ts
+index 126fb1e..7358a12 100644
+--- a/src/sync/plaud-delete.ts
++++ b/src/sync/plaud-delete.ts
+@@ -29,17 +29,22 @@ async function fileSize(path: string): Promise<number | null> {
+  * Checks: imported from this recorder and session, still active (not in Trash), playable file
+  * present, and the device's encrypted original kept byte for byte (size and SHA-256 recorded
+  * at import time match, and the size still matches what the device lists now).
++ * allowTrash: the user deletes the recorder copy of a recording whose vault copy is in Trash,
++ * after a warning that emptying Trash then removes the last copy. Trash keeps every file, so
++ * all the other checks still run.
+  */
+ export async function verifyVaultCopy(params: {
+   serial: string;
+   session: PlaudSessionEntry;
+   recording: VaultRecording | undefined;
+   libraryDirectory: string;
++  allowTrash?: boolean;
+ }): Promise<void> {
+   const { serial, session, recording } = params;
+   const source = `${serial}:${session.sessionId}`;
+   if (!recording || recording.sourceRecordingId !== source) throw new Error('This recording has not been imported into the vault, so it stays on the recorder.');
+-  if (recording.retentionState !== 'active') throw new Error('The vault copy is in Trash or being removed. Restore it before deleting the recorder copy.');
++  const kept = recording.retentionState === 'active' || (params.allowTrash === true && recording.retentionState === 'trash');
++  if (!kept) throw new Error('The vault copy is in Trash or being removed. Restore it before deleting the recorder copy.');
+   if (!((await fileSize(recording.filePath)) ?? 0)) throw new Error('The vault audio file is missing or empty, so the recorder copy is kept.');
+   const originals = join(params.libraryDirectory, 'originals', recording.id);
+   const original = join(originals, 'device-original.plaud');
+diff --git a/src/sync/plaud-direct.ts b/src/sync/plaud-direct.ts
+index 41acff5..2859428 100644
+--- a/src/sync/plaud-direct.ts
++++ b/src/sync/plaud-direct.ts
+@@ -78,14 +78,14 @@ export async function readDirectPlaudRecordings() {
+  * the audio cannot be recovered. Only the desktop route passes it, and only with its own confirmation.
+  */
+ export async function deleteDirectPlaudRecording(sessionId: number,
+-  findRecording: (sourceRecordingId: string) => Promise<VaultRecording | undefined>, options: { withoutCopy?: boolean } = {}) {
++  findRecording: (sourceRecordingId: string) => Promise<VaultRecording | undefined>, options: { withoutCopy?: boolean; allowTrash?: boolean } = {}) {
+   if (!Number.isSafeInteger(sessionId) || sessionId < 0 || sessionId > 0xffffffff) throw new Error('Invalid Plaud session ID');
+   return withDevice(async (connection, identity) => {
+     const before = await listPlaudSessions(connection);
+     const target = before.find(session => session.sessionId === sessionId);
+     if (!target) return { sessionId, deleted: false, alreadyGone: true, remaining: before.length };
+     if (options.withoutCopy !== true) await verifyVaultCopy({ serial: identity.serial, session: target, libraryDirectory: resolve(process.env.OPENPLOD_LIBRARY_PATH || './data/recordings'),
+-      recording: await findRecording(`${identity.serial}:${sessionId}`) });
++      recording: await findRecording(`${identity.serial}:${sessionId}`), allowTrash: options.allowTrash === true });
+     await deletePlaudSession(connection, sessionId);
+     const after = await listPlaudSessions(connection);
+     if (after.some(session => session.sessionId === sessionId)) throw new Error('The recorder still lists this recording after the delete. Refresh and check before retrying.');
+diff --git a/web/src/i18n/fr/plaudqueue.ts b/web/src/i18n/fr/plaudqueue.ts
+index 8625c89..b045d19 100644
+--- a/web/src/i18n/fr/plaudqueue.ts
++++ b/web/src/i18n/fr/plaudqueue.ts
+@@ -30,4 +30,7 @@ export const plaudqueue: Record<string, string> = {
+   'You can leave this page. The import goes on in the background, and the bar at the top of each page shows its progress.': 'Vous pouvez quitter cette page. L’import continue en arrière-plan et la barre en haut de chaque page indique sa progression.',
+   '{count} recording saved to your vault, then deleted from the recorder': '{count} enregistrement enregistré dans votre coffre, puis supprimé de l’enregistreur',
+   '{count} recordings saved to your vault, then deleted from the recorder': '{count} enregistrements enregistrés dans votre coffre, puis supprimés de l’enregistreur',
++  'Deleted from the recorder. The vault copy stays in Trash until you empty it.': 'Supprimé de l’enregistreur. La copie du coffre reste dans la corbeille jusqu’à ce que vous la vidiez.',
++  'The vault copy of this recording is in Trash.': 'La copie de cet enregistrement dans le coffre est dans la corbeille.',
++  'Delete it from your Note Pro? OpenPlod first checks that the copy in Trash is whole. After you empty Trash, the recording is gone for good, on the recorder and in the vault.': 'Le supprimer de votre Note Pro ? OpenPlod vérifie d’abord que la copie dans la corbeille est complète. Une fois la corbeille vidée, l’enregistrement est perdu pour de bon, sur l’enregistreur et dans le coffre.',
+ }
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index 460f12e..6fdb825 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -922,9 +922,9 @@ export const api = {
+   },
+   cancelDeviceOperation: () => fetchJSON('/plaud/device-cancel', { method: 'POST', signal: AbortSignal.timeout(10000) }),
+   /** withoutCopy deletes a recording that is not in the vault; the caller must have warned that it is lost for good. */
+-  deleteDeviceRecording: async (sessionId: number, signal?: AbortSignal, options: { withoutCopy?: boolean } = {}): Promise<{ deleted: boolean; alreadyGone: boolean; remaining: number }> => {
++  deleteDeviceRecording: async (sessionId: number, signal?: AbortSignal, options: { withoutCopy?: boolean; fromTrash?: boolean } = {}): Promise<{ deleted: boolean; alreadyGone: boolean; remaining: number }> => {
+     const res = await fetchJSON<ApiEnvelope<{ deleted: boolean; alreadyGone: boolean; remaining: number }>>('/plaud/device-delete', {
+-      method: 'POST', body: JSON.stringify(options.withoutCopy ? { sessionId, confirm: true, withoutCopy: true, confirmPermanentLoss: true } : { sessionId, confirm: true }),
++      method: 'POST', body: JSON.stringify(options.withoutCopy ? { sessionId, confirm: true, withoutCopy: true, confirmPermanentLoss: true } : options.fromTrash ? { sessionId, confirm: true, fromTrash: true } : { sessionId, confirm: true }),
+       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(150000)]) : AbortSignal.timeout(150000),
+     })
+     return res.data
+diff --git a/web/src/pages/DesktopPlaud.tsx b/web/src/pages/DesktopPlaud.tsx
+index 41be4a9..3314f6f 100644
+--- a/web/src/pages/DesktopPlaud.tsx
++++ b/web/src/pages/DesktopPlaud.tsx
+@@ -19,7 +19,7 @@ const sessionDate = (session: DeviceRecording) => formatDate(session.sessionId *
+ // Each Bluetooth action opens and closes its own connection, so the page keeps the last check
+ // here while the app runs. Leaving and reopening the page then shows it instead of "Not connected".
+ let lastCheck: { status: PlaudStatus | null; sessions: DeviceRecording[] | null; checkedAt: Date | null } = { status: null, sessions: null, checkedAt: null }
+-type DeleteMode = 'verified' | 'importFirst' | 'withoutCopy'
++type DeleteMode = 'verified' | 'importFirst' | 'withoutCopy' | 'trashed'
+ 
+ export function DesktopPlaud() {
+   const [status, setStatus] = useState<PlaudStatus | null>(lastCheck.status)
+@@ -133,6 +133,7 @@ export function DesktopPlaud() {
+   // verified: an imported recording; the service checks the vault copy first.
+   // importFirst: a new recording; import it, then delete it the verified way.
+   // withoutCopy: a new recording deleted without saving, after the permanent-loss warning.
++  // trashed: an imported recording whose vault copy is in Trash; the service checks that copy first.
+   const removeFromDevice = async (mode: DeleteMode) => {
+     if (active.current || !deleteConfirmation) return
+     const session = deleteConfirmation
+@@ -147,12 +148,13 @@ export function DesktopPlaud() {
+     setDeleteConfirmation(null); setError(''); setNotice(''); setDownloading(session.sessionId)
+     try {
+       setPhase('deleting')
+-      const result = await api.deleteDeviceRecording(session.sessionId, controller.signal, { withoutCopy: mode === 'withoutCopy' })
++      const result = await api.deleteDeviceRecording(session.sessionId, controller.signal, { withoutCopy: mode === 'withoutCopy', fromTrash: mode === 'trashed' })
+       if (controller.signal.aborted) return
+       setSessions(current => current?.filter(item => item.sessionId !== session.sessionId) ?? null)
+       setSelected(current => current.filter(value => value !== session.sessionId))
+       setNotice(!result.deleted ? t('That recording was already gone from the recorder.')
+         : mode === 'withoutCopy' ? t('Deleted from the recorder. No copy was saved.')
++        : mode === 'trashed' ? t('Deleted from the recorder. The vault copy stays in Trash until you empty it.')
+         : t('Deleted from the recorder. The vault copy is kept.'))
+     } catch (failure) {
+       if (mounted.current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : t('Delete from the recorder failed'))
+@@ -208,7 +210,7 @@ export function DesktopPlaud() {
+               <FileAudio /><div className="plaud-session-name"><strong>{sessionDate(session)}</strong><small>{t('Session {id}', { id: session.sessionId })}</small></div><span className="plaud-session-size">{t('{value} KB', { value: Math.round(session.size / 1024) })}</span>
+               <span className="plaud-session-state" data-imported={!!session.recordingId} data-queued={queueRunning && (waitingIds.has(session.sessionId) || queue?.current?.sessionId === session.sessionId)}>{queueRunning && queue?.current?.sessionId === session.sessionId ? (queue.current.phase === 'downloading' && queue.current.bytesTotal > 0 ? t('Importing {percent}%', { percent: Math.round(queue.current.bytesDone / queue.current.bytesTotal * 100) }) : plaudPhaseLabel(queue.current.phase)) : waitingIds.has(session.sessionId) ? t('Queued') : session.retentionState === 'trash' ? t('In Trash') : session.recordingId ? t('Imported') : t('New')}</span>
+               {session.recordingId ? <><Button asChild variant="ghost" size="icon"><Link title={t('Open recording')} aria-label={t('Open recording {id}', { id: session.sessionId })} to={`/recording/${session.recordingId}`}><FolderOpen /></Link></Button>
+-                {session.retentionState === 'active' && <IconButton label={t('Delete recording {id} from the recorder', { id: session.sessionId })} disabled={busy} onClick={() => setDeleteConfirmation(session)}>{phase === 'deleting' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Trash2 />}</IconButton>}</> : <><IconButton label={t('Import recording {id}', { id: session.sessionId })} disabled={busy} onClick={() => setConfirmation([session])}>{queueRunning && queue?.current?.sessionId === session.sessionId ? <Loader2 className="animate-spin" /> : <Download />}</IconButton>
++                {(session.retentionState === 'active' || session.retentionState === 'trash') && <IconButton label={t('Delete recording {id} from the recorder', { id: session.sessionId })} disabled={busy} onClick={() => setDeleteConfirmation(session)}>{phase === 'deleting' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Trash2 />}</IconButton>}</> : <><IconButton label={t('Import recording {id}', { id: session.sessionId })} disabled={busy} onClick={() => setConfirmation([session])}>{queueRunning && queue?.current?.sessionId === session.sessionId ? <Loader2 className="animate-spin" /> : <Download />}</IconButton>
+                 <IconButton label={t('Delete recording {id} from the recorder', { id: session.sessionId })} disabled={busy} onClick={() => setDeleteConfirmation(session)}>{phase === 'deleting' && downloading === session.sessionId ? <Loader2 className="animate-spin" /> : <Trash2 />}</IconButton></>}
+             </div>)}</div>
+           </>}
+@@ -226,7 +228,10 @@ export function DesktopPlaud() {
+       <p className="plaud-confirm-copy">{t('Save the selected audio to your OpenPlod vault? Original recordings will stay on your Plaud.')}</p><ul className="plaud-confirm-list">{confirmation.map(session => <li key={session.sessionId}><FileAudio /><span>{sessionDate(session)}</span><small>{t('{value} KB', { value: Math.round(session.size / 1024) })}</small></li>)}</ul>
+       <footer><Button variant="ghost" onClick={() => setConfirmation(null)}><X />{t('Cancel')}</Button><Button onClick={() => void download()}><Download />{tn(confirmation.length, 'Import {count} recording', 'Import {count} recordings')}</Button></footer>
+     </NoteDialog>}
+-    {deleteConfirmation && (deleteConfirmation.recordingId ? <NoteDialog title={t('Delete from recorder')} description={sessionDate(deleteConfirmation)} busy={false} onClose={() => setDeleteConfirmation(null)}>
++    {deleteConfirmation && (deleteConfirmation.recordingId && deleteConfirmation.retentionState === 'trash' ? <NoteDialog title={t('Delete from recorder')} description={sessionDate(deleteConfirmation)} busy={false} onClose={() => setDeleteConfirmation(null)}>
++      <p className="plaud-confirm-copy"><strong>{t('The vault copy of this recording is in Trash.')}</strong> {t('Delete it from your Note Pro? OpenPlod first checks that the copy in Trash is whole. After you empty Trash, the recording is gone for good, on the recorder and in the vault.')}</p><ul className="plaud-confirm-list"><li><FileAudio /><span>{sessionDate(deleteConfirmation)}</span><small>{t('{value} KB', { value: Math.round(deleteConfirmation.size / 1024) })}</small></li></ul>
++      <footer><Button variant="ghost" onClick={() => setDeleteConfirmation(null)}><X />{t('Cancel')}</Button><Button variant="destructive" onClick={() => void removeFromDevice('trashed')}><Trash2 />{t('Delete from recorder')}</Button></footer>
++    </NoteDialog> : deleteConfirmation.recordingId ? <NoteDialog title={t('Delete from recorder')} description={sessionDate(deleteConfirmation)} busy={false} onClose={() => setDeleteConfirmation(null)}>
+       <p className="plaud-confirm-copy">{t('Delete this recording from your Note Pro? OpenPlod first checks that the vault holds a whole copy. The recorder copy cannot be restored.')}</p><ul className="plaud-confirm-list"><li><FileAudio /><span>{sessionDate(deleteConfirmation)}</span><small>{t('{value} KB', { value: Math.round(deleteConfirmation.size / 1024) })}</small></li></ul>
+       <footer><Button variant="ghost" onClick={() => setDeleteConfirmation(null)}><X />{t('Cancel')}</Button><Button variant="destructive" onClick={() => void removeFromDevice('verified')}><Trash2 />{t('Delete from recorder')}</Button></footer>
+     </NoteDialog> : <NoteDialog title={t('Delete from recorder')} description={sessionDate(deleteConfirmation)} busy={false} onClose={() => setDeleteConfirmation(null)}>
