@@ -6,7 +6,7 @@ and the app exits before the installer file is removed, so each update left abou
 temp folder. Ten seconds after start-up, OpenPlod now removes those folders: for this version or an
 older one (the install succeeded), and for a newer version after 7 days (an install that did not
 finish). It removes a folder only when every entry is an installer file with the expected name, and
-never follows a link. Unit tests: src-tauri/src/updater_cleanup.rs (run in the auto-build).
+never follows a link or junction. Each file is checked again just before it is deleted. Unit tests: src-tauri/src/updater_cleanup.rs (run in the auto-build).
 ---
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
 index c81dfe8..3d82330 100644
@@ -33,10 +33,10 @@ index c81dfe8..3d82330 100644
        app.manage(RuntimeInfo {
 diff --git a/src-tauri/src/updater_cleanup.rs b/src-tauri/src/updater_cleanup.rs
 new file mode 100644
-index 0000000..5524bc5
+index 0000000..a095bd8
 --- /dev/null
 +++ b/src-tauri/src/updater_cleanup.rs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,189 @@
 +//! Deletes the installers that the updater leaves in the temp folder.
 +//!
 +//! tauri-plugin-updater writes each update to `%TEMP%\<App>-<version>-updater-<random>\` as
@@ -46,7 +46,13 @@ index 0000000..5524bc5
 +//! At start-up (after a short wait, so the installer process has closed) this removes:
 +//! - folders for this version or an older one: that install succeeded;
 +//! - folders for a newer version that are more than 7 days old: that install did not finish.
-+//! A folder is touched only when every entry in it is an installer file with the expected name.
++//!
++//! Limits, so nothing else is touched:
++//! - only the top level of the temp folder is read, never subfolders of other programs;
++//! - only folders named `<App>-<x.y.z>-updater-<random>`, never a file, link or junction;
++//! - only when every entry in the folder is an installer file named `<App>-<x.y.z>-installer*.exe|.msi`;
++//! - each file is checked again just before it is deleted; anything else stays, and then the
++//!   folder stays too (an empty folder is the only kind `remove_dir` removes).
 +
 +use std::fs;
 +use std::path::Path;
@@ -71,15 +77,33 @@ index 0000000..5524bc5
 +  parse_version(version).map(|_| version)
 +}
 +
-+/// True when every entry is an installer file `<app>-<version>-installer*.exe|.msi`.
-+fn only_installers(app: &str, version: &str, folder: &Path) -> bool {
++/// A link, junction or other reparse point. These are never followed or removed.
++fn is_link(meta: &fs::Metadata) -> bool {
++  #[cfg(windows)]
++  {
++    use std::os::windows::fs::MetadataExt;
++    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
++    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return true; }
++  }
++  meta.file_type().is_symlink()
++}
++
++/// True for a plain file named `<app>-<version>-installer*.exe` or `.msi` (case ignored).
++fn is_installer_file(app: &str, version: &str, path: &Path) -> bool {
++  let Ok(meta) = fs::symlink_metadata(path) else { return false };
++  if is_link(&meta) || !meta.is_file() { return false; }
++  let Some(name) = path.file_name() else { return false };
++  let name = name.to_string_lossy().to_lowercase();
 +  let prefix = format!("{app}-{version}-installer").to_lowercase();
++  name.starts_with(&prefix) && (name.ends_with(".exe") || name.ends_with(".msi"))
++}
++
++/// True when every entry is an installer file (an empty folder counts too).
++fn only_installers(app: &str, version: &str, folder: &Path) -> bool {
 +  let Ok(entries) = fs::read_dir(folder) else { return false };
 +  for entry in entries {
 +    let Ok(entry) = entry else { return false };
-+    let Ok(kind) = entry.file_type() else { return false };
-+    let name = entry.file_name().to_string_lossy().to_lowercase();
-+    if !kind.is_file() || !name.starts_with(&prefix) || !(name.ends_with(".exe") || name.ends_with(".msi")) { return false; }
++    if !is_installer_file(app, version, &entry.path()) { return false; }
 +  }
 +  true
 +}
@@ -99,14 +123,20 @@ index 0000000..5524bc5
 +    let Some(version) = folder_version(app, &name) else { continue };
 +    let Some(parsed) = parse_version(version) else { continue };
 +    let path = entry.path();
-+    // A link or junction is never followed or removed.
 +    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-+    if !meta.is_dir() { continue; }
++    if is_link(&meta) || !meta.is_dir() { continue; }
++    // Future dates (a wrong clock) give no age, so only the version rule can apply.
 +    let age = meta.modified().ok().and_then(|modified| now.duration_since(modified).ok());
 +    if !should_remove(parsed, running, age) || !only_installers(app, version, &path) { continue; }
-+    // Files first, then the empty folder; a file still in use (installer running) stops it until next start.
-+    let files_removed = fs::read_dir(&path).map(|files| files.flatten().all(|file| fs::remove_file(file.path()).is_ok())).unwrap_or(false);
-+    if files_removed && fs::remove_dir(&path).is_ok() { removed.push(name); }
++    // Delete installer files only, checking each one again. A file still in use (installer
++    // running) or anything that appeared meanwhile stays, and then the folder stays too.
++    if let Ok(files) = fs::read_dir(&path) {
++      for file in files.flatten() {
++        let file_path = file.path();
++        if is_installer_file(app, version, &file_path) { let _ = fs::remove_file(&file_path); }
++      }
++    }
++    if fs::remove_dir(&path).is_ok() { removed.push(name); }
 +  }
 +  removed
 +}
@@ -130,41 +160,69 @@ index 0000000..5524bc5
 +    for file in files { fs::write(path.join(file), b"installer").unwrap(); }
 +  }
 +
++  fn test_root(label: &str) -> std::path::PathBuf {
++    let temp = std::env::temp_dir().join(format!("openplod-cleanup-test-{label}-{}", std::process::id()));
++    let _ = fs::remove_dir_all(&temp);
++    fs::create_dir_all(&temp).unwrap();
++    temp
++  }
++
 +  #[test]
 +  fn versions_and_names() {
 +    assert_eq!(parse_version("1.1.17"), Some((1, 1, 17)));
 +    assert_eq!(parse_version("1.2.0-beta.1"), Some((1, 2, 0)));
 +    assert_eq!(parse_version("1.1"), None);
++    assert_eq!(parse_version("1.1.17.4"), None);
 +    assert_eq!(folder_version("OpenPlod", "OpenPlod-1.1.17-updater-Ab12Cd"), Some("1.1.17"));
 +    assert_eq!(folder_version("OpenPlod", "OpenPlodX-1.1.17-updater-Ab12Cd"), None);
++    assert_eq!(folder_version("OpenPlod", "openplod-1.1.17-updater-Ab12Cd"), None);
 +    assert_eq!(folder_version("OpenPlod", "OpenPlod-latest-updater-Ab12Cd"), None);
++    assert_eq!(folder_version("OpenPlod", "OpenPlod-1.1.17-backup-Ab12Cd"), None);
 +    assert_eq!(folder_version("OpenPlod", "ferdium-updater"), None);
 +  }
 +
 +  #[test]
 +  fn removes_finished_installs_and_keeps_everything_else() {
-+    let temp = std::env::temp_dir().join(format!("openplod-cleanup-test-{}", std::process::id()));
-+    let _ = fs::remove_dir_all(&temp);
-+    fs::create_dir_all(&temp).unwrap();
++    let temp = test_root("main");
 +    folder(&temp, "OpenPlod-1.1.16-updater-aaaa", &["OpenPlod-1.1.16-installer.exe"]);
 +    folder(&temp, "OpenPlod-1.1.18-updater-bbbb", &["OpenPlod-1.1.18-installer.exe"]);
 +    folder(&temp, "OpenPlod-1.1.19-updater-cccc", &["OpenPlod-1.1.19-installer.exe"]);
 +    folder(&temp, "OpenPlod-1.1.15-updater-dddd", &["OpenPlod-1.1.15-installer.exe", "notes.txt"]);
 +    folder(&temp, "OtherApp-1.0.0-updater-eeee", &["OtherApp-1.0.0-installer.exe"]);
 +    folder(&temp, "OpenPlod-1.1.14-updater-ffff", &[]);
++    // Wrong version in the file name, a look-alike extension, and a subfolder: all stay.
++    folder(&temp, "OpenPlod-1.1.13-updater-gggg", &["OpenPlod-1.1.12-installer.exe"]);
++    folder(&temp, "OpenPlod-1.1.12-updater-hhhh", &["OpenPlod-1.1.12-installer.exe.txt"]);
++    folder(&temp, "OpenPlod-1.1.11-updater-iiii", &["OpenPlod-1.1.11-installer.exe"]);
++    fs::create_dir_all(temp.join("OpenPlod-1.1.11-updater-iiii").join("OpenPlod-1.1.11-installer.exe.d")).unwrap();
++    // A file (not a folder) with an updater name stays.
++    fs::write(temp.join("OpenPlod-1.1.10-updater-jjjj"), b"not a folder").unwrap();
 +
 +    let mut removed = clean(&temp, "OpenPlod", "1.1.18", SystemTime::now());
 +    removed.sort();
 +    // Older and same version go; an empty leftover folder goes too.
 +    assert_eq!(removed, vec!["OpenPlod-1.1.14-updater-ffff", "OpenPlod-1.1.16-updater-aaaa", "OpenPlod-1.1.18-updater-bbbb"]);
-+    // A newer version (install not done yet), a folder with another file, and another app stay.
-+    assert!(temp.join("OpenPlod-1.1.19-updater-cccc").exists());
++    assert!(temp.join("OpenPlod-1.1.19-updater-cccc").join("OpenPlod-1.1.19-installer.exe").exists());
++    assert!(temp.join("OpenPlod-1.1.15-updater-dddd").join("OpenPlod-1.1.15-installer.exe").exists());
 +    assert!(temp.join("OpenPlod-1.1.15-updater-dddd").join("notes.txt").exists());
-+    assert!(temp.join("OtherApp-1.0.0-updater-eeee").exists());
++    assert!(temp.join("OtherApp-1.0.0-updater-eeee").join("OtherApp-1.0.0-installer.exe").exists());
++    assert!(temp.join("OpenPlod-1.1.13-updater-gggg").join("OpenPlod-1.1.12-installer.exe").exists());
++    assert!(temp.join("OpenPlod-1.1.12-updater-hhhh").join("OpenPlod-1.1.12-installer.exe.txt").exists());
++    assert!(temp.join("OpenPlod-1.1.11-updater-iiii").join("OpenPlod-1.1.11-installer.exe").exists());
++    assert!(temp.join("OpenPlod-1.1.10-updater-jjjj").is_file());
 +
-+    // Eight days later the unfinished newer install goes too.
++    // Eight days later the unfinished newer install goes too; nothing else changes.
 +    let later = SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60);
 +    assert_eq!(clean(&temp, "OpenPlod", "1.1.18", later), vec!["OpenPlod-1.1.19-updater-cccc"]);
++    fs::remove_dir_all(&temp).unwrap();
++  }
++
++  #[test]
++  fn a_bad_running_version_removes_nothing() {
++    let temp = test_root("version");
++    folder(&temp, "OpenPlod-1.1.16-updater-aaaa", &["OpenPlod-1.1.16-installer.exe"]);
++    assert!(clean(&temp, "OpenPlod", "not-a-version", SystemTime::now()).is_empty());
++    assert!(temp.join("OpenPlod-1.1.16-updater-aaaa").join("OpenPlod-1.1.16-installer.exe").exists());
 +    fs::remove_dir_all(&temp).unwrap();
 +  }
 +}
