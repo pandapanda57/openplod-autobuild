@@ -29,6 +29,7 @@ What each build changes compared with official OpenPlod:
   - the installers that updates leave in the temp folder (`OpenPlod-<version>-updater-…`, about 100 MB each) are deleted at the next start once that version is installed, and after 7 days if the install did not finish
   - "Delete from recorder" also for a recording whose vault copy is in Trash: the same vault check runs, after a warning that emptying Trash then removes the last copy
   - one OpenPlod at a time: starting it again brings the open window to the front (official Tauri single-instance plugin)
+  - the window opens at 1750 × 980, in the centre of the screen
   - a new icon: a ring of blue sound bars around a dot (desktop, taskbar, tray, installer, sidebar)
   - fixed recording times in one upstream test ("recurring topics"), which failed at random (test change only)
   - React Router 7: the build upgrades react-router and react-router-dom to 7.18.3 or later (6.x has a high advisory, GHSA-x8j4-g9rr-8j87), and the patch removes the version 6 `future` prop

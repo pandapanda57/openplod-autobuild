@@ -1,0 +1,22 @@
+Subject: [PATCH] Open the window at 1750 x 980, in the centre of the screen
+
+The main window opened at 1180 x 780 in the Windows default position. It now opens at 1750 x 980
+(the inner size of the window in the user screenshot, at 100% display scale), in the centre of the
+screen. The minimum size (860 x 620) does not change. The app does not keep the size between starts.
+---
+diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
+index 0f1b7fb..e45bfd0 100644
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -13,8 +13,9 @@
+     "windows": [
+       {
+         "title": "OpenPlod",
+-        "width": 1180,
+-        "height": 780,
++        "width": 1750,
++        "height": 980,
++        "center": true,
+         "minWidth": 860,
+         "minHeight": 620,
+         "resizable": true,
