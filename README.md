@@ -30,6 +30,7 @@ What each build changes compared with official OpenPlod:
   - "Delete from recorder" also for a recording whose vault copy is in Trash: the same vault check runs, after a warning that emptying Trash then removes the last copy
   - one OpenPlod at a time: starting it again brings the open window to the front (official Tauri single-instance plugin)
   - the window opens at 1750 × 980, in the centre of the screen
+  - the Plaud Bluetooth connection stays open for 3 minutes after the last task, so the next refresh, import or delete starts with no new connection. The Plaud Device page shows "Connected, closes in m:ss", a Disconnect button, and a note that the Plaud phone app cannot connect while OpenPlod holds the recorder
   - a new icon: a ring of blue sound bars around a dot (desktop, taskbar, tray, installer, sidebar)
   - fixed recording times in one upstream test ("recurring topics"), which failed at random (test change only)
   - React Router 7: the build upgrades react-router and react-router-dom to 7.18.3 or later (6.x has a high advisory, GHSA-x8j4-g9rr-8j87), and the patch removes the version 6 `future` prop

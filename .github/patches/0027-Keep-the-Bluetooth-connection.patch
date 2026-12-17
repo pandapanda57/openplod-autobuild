@@ -1,0 +1,784 @@
+Subject: [PATCH] Keep the Bluetooth connection between Plaud tasks, with a Disconnect button
+
+Before this patch, each Plaud task (refresh, import, delete) opened a new Bluetooth connection, logged
+in and closed it. Each click waited 5-15 s for a new connection. OpenPlod now keeps one logged-in
+connection:
+- A task from the user keeps it for 3 minutes after the task ends. OPENPLOD_PLAUD_IDLE_SECONDS sets
+  a different time.
+- A recording-list read every 45 s keeps the link up. If the read fails, OpenPlod closes the link.
+- Automatic import uses an open connection, but it never keeps one open itself.
+- A failed task closes the connection. If the link drops, OpenPlod opens one fresh connection.
+- A task waits up to 20 s for the task in progress. After that it fails with "already running".
+- The status check uses the kept connection, because a connected recorder does not advertise.
+The Plaud Device page shows "Connected, closes in m:ss" and a Disconnect button. Disconnect closes
+the connection at once. It does not work while an import or a delete is in progress. A note tells
+the user that the Plaud phone app cannot connect to the recorder while OpenPlod is connected.
+GET /api/plaud/connection and POST /api/plaud/disconnect are new. /api/plaud/activity also sends the
+connection state.
+---
+diff --git a/src/api/plaud.ts b/src/api/plaud.ts
+index 93f4a32..a22c37d 100644
+--- a/src/api/plaud.ts
++++ b/src/api/plaud.ts
+@@ -16,7 +16,7 @@ import { queueRecordingProcessing } from '../library/processing';
+ import { saveGeneratedTranscript } from '../library/transcript-history';
+ import { FolderWatcher } from '../sync/folder-watcher';
+ import { scanDesktopPlaud } from '../sync/desktop-plaud';
+-import { cancelDirectPlaud, deleteDirectPlaudRecording, directPlaudConfigured, importDirectPlaudRecording, readDirectPlaudRecordings } from '../sync/plaud-direct';
++import { cancelDirectPlaud, deleteDirectPlaudRecording, directPlaudConfigured, directPlaudConnection, directPlaudHeld, disconnectDirectPlaud, importDirectPlaudRecording, readDirectPlaudRecordings } from '../sync/plaud-direct';
+ import { readDeviceCredentials } from '../sync/plaud-device-auth';
+ import { isBluetoothIdentifier } from '../sync/plaud-bridge';
+ import { detectPlaudEnvironment, type PlaudEnvironment } from '../sync/plaud-environment';
+@@ -107,7 +107,16 @@ app.get('/activity', c => {
+   let automatic: ReturnType<typeof automaticPlaud.status> | null = null;
+   try { automatic = automaticPlaud.status(); } catch { automatic = null; }
+   return c.json({ success: true, data: { queue: plaudImports.status(),
+-    automatic: automatic && { enabled: automatic.enabled, running: automatic.running, lastChecked: automatic.lastChecked, error: automatic.error, retryAt: automatic.retryAt, current: automatic.current } } });
++    automatic: automatic && { enabled: automatic.enabled, running: automatic.running, lastChecked: automatic.lastChecked, error: automatic.error, retryAt: automatic.retryAt, current: automatic.current },
++    connection: directPlaudConnection() } });
++});
++
++// Patch 27: the kept Bluetooth connection. GET reads its state, POST /disconnect closes it at once.
++app.get('/connection', c => { c.header('Cache-Control', 'no-store'); return c.json({ success: true, data: directPlaudConnection() }); });
++app.post('/disconnect', async c => {
++  c.header('Cache-Control', 'no-store');
++  try { return c.json({ success: true, data: await disconnectDirectPlaud() }); }
++  catch (error) { return c.json({ success: false, error: error instanceof Error ? error.message : 'Disconnect failed' }, 409); }
+ });
+ 
+ // Body: { sessionIds: number[] } (or { sessionId } from older callers), confirm: true, and
+@@ -529,7 +538,12 @@ app.get('/status', async c => {
+   const bluetoothUsable = environment.checks
+     .filter(check => check.id === 'platform' || check.id === 'bridge' || check.id === 'adapter')
+     .every(check => check.ok);
+-  const device = bluetoothUsable
++  // A recorder that OpenPlod holds does not advertise, so a scan would report it missing (patch 27).
++  const held = bluetoothUsable && directPlaudHeld() ? await loadIdentity().catch(() => null) : null;
++  const device = held
++    ? { detected: true, name: 'Plaud Note Pro', connectionVerified: true, identifier: held.identifier, serial: held.serial,
++        protocolVersion: 20, rssi: null, detail: 'Connected. OpenPlod holds the recorder.' }
++    : bluetoothUsable
+     ? await scanDesktopPlaud()
+     : { detected: false, name: null, connectionVerified: false, identifier: null, serial: null,
+         protocolVersion: null, rssi: null,
+diff --git a/src/sync/plaud-auto-import.ts b/src/sync/plaud-auto-import.ts
+index c403798..e57f7b7 100644
+--- a/src/sync/plaud-auto-import.ts
++++ b/src/sync/plaud-auto-import.ts
+@@ -11,7 +11,10 @@ export class PlaudAutoImport {
+   private current: { sessionId: number; phase: DirectImportProgress['phase']; bytesDone: number; bytesTotal: number } | null = null;
+   /** True while something else (the manual import queue) owns the recorder: the check waits. */
+   private paused: () => boolean = () => false;
+-  constructor(private database: Database, private adapter = { configured: directPlaudConfigured, list: readDirectPlaudRecordings, import: importDirectPlaudRecording }) {
++  // Patch 27: the automatic check uses a kept connection but never keeps the recorder itself.
++  constructor(private database: Database, private adapter = { configured: directPlaudConfigured,
++    list: () => readDirectPlaudRecordings({ background: true }),
++    import: (sessionId: number, onProgress?: (progress: DirectImportProgress) => void) => importDirectPlaudRecording(sessionId, onProgress, { background: true }) }) {
+     database.exec(`CREATE TABLE IF NOT EXISTS plaud_import_events (id INTEGER PRIMARY KEY AUTOINCREMENT, recording_id TEXT NOT NULL, created_at TEXT NOT NULL);`);
+   }
+   enabled() { return (this.database.query("SELECT value FROM user_settings WHERE key='directPlaudAutoImport'").get() as { value: string } | null)?.value === 'true'; }
+diff --git a/src/sync/plaud-connection.ts b/src/sync/plaud-connection.ts
+index 3242f78..02111d5 100644
+--- a/src/sync/plaud-connection.ts
++++ b/src/sync/plaud-connection.ts
+@@ -48,5 +48,10 @@ export class PlaudConnection {
+     return this.cipher.decrypt(await this.transport.packet(timeoutMs));
+   }
+ 
++  /** True while the link is up and the encrypted session is set (kept connections, patch 27). */
++  get alive() { return this.cipher !== null && this.transport.alive; }
++
++  discardPackets() { this.transport.discardPackets(); }
++
+   async close() { this.cipher?.destroy(); this.cipher = null; await this.transport.close(); }
+ }
+diff --git a/src/sync/plaud-direct.ts b/src/sync/plaud-direct.ts
+index 2859428..c1e494d 100644
+--- a/src/sync/plaud-direct.ts
++++ b/src/sync/plaud-direct.ts
+@@ -12,14 +12,44 @@ import { evaluateTailChecksum, TransferChecksumMismatch } from './transfer-check
+ import { ensureDiskSpace, fsyncDirectory } from '../library/durable-files';
+ import { bluetoothSupported, isBluetoothIdentifier, isDesktopPlatform } from './plaud-bridge';
+ import { BINDING_TOKEN_PATTERN, PLAUD_SERIAL_PATTERN, identityFilePath } from './plaud-provision';
++import { PlaudSessionKeeper } from './plaud-session';
+ 
+ interface DeviceIdentity extends PlaudIdentity { identifier: string; serial: string; bindingToken: string }
+ const vaultRoot = () => dirname(resolve(process.env.OPENPLOD_LIBRARY_PATH || './data/recordings'));
+ const identityPath = identityFilePath;
+-let active: AbortController | null = null;
++
++// Patch 27: one logged-in connection is kept between actions (see plaud-session.ts).
++async function openDevice(identity: DeviceIdentity, signal: AbortSignal) {
++  const transport = new PlaudTransport(identity.identifier);
++  const connection = new PlaudConnection(transport);
++  const abort = () => { void connection.close(); };
++  signal.addEventListener('abort', abort, { once: true });
++  try {
++    await transport.wait(event => event.event === 'ready', 45000);
++    await connection.establishEncryption(identity);
++    await recordingHandshake(connection, identity.bindingToken);
++    return connection;
++  } catch (error) {
++    await connection.close();
++    throw error;
++  } finally { signal.removeEventListener('abort', abort); }
++}
++const idleSeconds = Number(process.env.OPENPLOD_PLAUD_IDLE_SECONDS);
++const keeper = new PlaudSessionKeeper<PlaudConnection, DeviceIdentity>({
++  open: openDevice,
++  keepAlive: connection => listPlaudSessions(connection),
++  idleMs: Number.isFinite(idleSeconds) && idleSeconds >= 10 ? idleSeconds * 1000 : undefined,
++});
++let keptFor: string | null = null;
+ 
+ export const directPlaudConfigured = () => isDesktopPlatform() && bluetoothSupported() && existsSync(identityPath());
+-export function cancelDirectPlaud() { active?.abort(); }
++export function cancelDirectPlaud() { keeper.cancel(); }
++/** State of the kept connection, for the Plaud Device page. */
++export const directPlaudConnection = () => keeper.status();
++/** True while OpenPlod holds the recorder (it does not advertise then, so a scan cannot see it). */
++export const directPlaudHeld = () => keeper.connected();
++/** The Disconnect button. Refuses while an import or delete runs. */
++export const disconnectDirectPlaud = () => keeper.disconnect();
+ 
+ export async function loadIdentity(): Promise<DeviceIdentity> {
+   const file = identityPath(), info = await stat(file);
+@@ -36,38 +66,22 @@ export async function loadIdentity(): Promise<DeviceIdentity> {
+   return identity;
+ }
+ 
+-async function withDevice<T>(operation: (connection: PlaudConnection, identity: DeviceIdentity, signal: AbortSignal) => Promise<T>): Promise<T> {
+-  if (active) throw new Error('A Plaud Bluetooth operation is already running');
++/** background: automatic import. It uses a kept connection but never keeps one open itself. */
++type ActionOptions = { background?: boolean };
++
++async function withDevice<T>(operation: (connection: PlaudConnection, identity: DeviceIdentity, signal: AbortSignal) => Promise<T>,
++  options: ActionOptions = {}): Promise<T> {
+   if (!directPlaudConfigured()) throw new Error('Authorize this Plaud recorder on this computer before connecting');
+-  const controller = new AbortController(); active = controller;
+-  try {
+-    const identity = await loadIdentity();
+-    for (let attempt = 0; attempt < 2; attempt++) {
+-      controller.signal.throwIfAborted();
+-      const transport = new PlaudTransport(identity.identifier);
+-      const connection = new PlaudConnection(transport);
+-      const abort = () => { void connection.close(); };
+-      controller.signal.addEventListener('abort', abort, { once: true });
+-      try {
+-        await transport.wait(event => event.event === 'ready', 45000);
+-        await connection.establishEncryption(identity);
+-        await recordingHandshake(connection, identity.bindingToken);
+-        return await operation(connection, identity, controller.signal);
+-      } catch (error) {
+-        controller.signal.throwIfAborted();
+-        if (attempt !== 0 || !(error instanceof Error) || !/timeout|timed out|disconnected|bridge exited/i.test(error.message)) throw error;
+-      } finally {
+-        controller.signal.removeEventListener('abort', abort);
+-        await connection.close();
+-      }
+-    }
+-    throw new Error('Plaud connection failed after one fresh retry');
+-  } finally { active = null; }
++  const identity = await loadIdentity();
++  // A new recorder identity (authorized again) must not reuse the old recorder's connection.
++  if (keptFor !== identity.identifier) { await keeper.close(); keptFor = identity.identifier; }
++  return keeper.run(identity, options.background ? 'background' : 'user',
++    (connection, signal) => operation(connection, identity, signal));
+ }
+ 
+-export async function readDirectPlaudRecordings() {
++export async function readDirectPlaudRecordings(options: ActionOptions = {}) {
+   return withDevice(async (connection, identity) => ({ serial: identity.serial,
+-    sessions: await listPlaudSessions(connection), checkedAt: new Date().toISOString() }));
++    sessions: await listPlaudSessions(connection), checkedAt: new Date().toISOString() }), options);
+ }
+ 
+ /**
+@@ -106,7 +120,7 @@ async function runAudioTool(command: string[]) {
+ /** Progress of one import, for the app's progress bar (see plaud-import-queue). */
+ export type DirectImportProgress = { phase: 'downloading' | 'saving'; bytesDone?: number; bytesTotal?: number };
+ 
+-export async function importDirectPlaudRecording(sessionId: number, onProgress?: (progress: DirectImportProgress) => void) {
++export async function importDirectPlaudRecording(sessionId: number, onProgress?: (progress: DirectImportProgress) => void, options: ActionOptions = {}) {
+   if (!Number.isSafeInteger(sessionId) || sessionId < 0 || sessionId > 0xffffffff) throw new Error('Invalid Plaud session ID');
+   return withDevice(async (connection, identity, signal) => {
+     const sessions = await listPlaudSessions(connection);
+@@ -182,5 +196,5 @@ export async function importDirectPlaudRecording(sessionId: number, onProgress?:
+       for (const path of [encryptedPath, oggPath, playbackPath]) await unlink(path).catch(() => undefined);
+       await rmdir(temporary).catch(() => undefined);
+     }
+-  });
++  }, options);
+ }
+diff --git a/src/sync/plaud-session.test.ts b/src/sync/plaud-session.test.ts
+new file mode 100644
+index 0000000..b622cd7
+--- /dev/null
++++ b/src/sync/plaud-session.test.ts
+@@ -0,0 +1,165 @@
++import { describe, expect, test } from 'bun:test';
++import { PlaudSessionKeeper, type KeptConnection } from './plaud-session';
++
++class FakeConnection implements KeptConnection {
++  alive = true;
++  closed = 0;
++  discarded = 0;
++  discardPackets() { this.discarded++; }
++  async close() { this.closed++; this.alive = false; }
++}
++
++function keeper(options: { idleMs?: number; keepAliveMs?: number; waitMs?: number; keepAlive?: (c: FakeConnection) => Promise<unknown>; openFails?: () => Error | null } = {}) {
++  const opened: FakeConnection[] = [];
++  const keepAlives: number[] = [];
++  const instance = new PlaudSessionKeeper<FakeConnection, string>({
++    open: async () => {
++      const failure = options.openFails?.();
++      if (failure) throw failure;
++      const connection = new FakeConnection(); opened.push(connection); return connection;
++    },
++    keepAlive: options.keepAlive ?? (async () => { keepAlives.push(Date.now()); }),
++    idleMs: options.idleMs ?? 200,
++    keepAliveMs: options.keepAliveMs ?? 60,
++    waitMs: options.waitMs ?? 40,
++  });
++  return { instance, opened, keepAlives };
++}
++
++const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
++
++describe('PlaudSessionKeeper (patch 27)', () => {
++  test('a user action keeps the connection, the next action reuses it', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    expect(await instance.run('id', 'user', async () => 'first')).toBe('first');
++    expect(await instance.run('id', 'user', async () => 'second')).toBe('second');
++    expect(opened.length).toBe(1);
++    expect(instance.status().state).toBe('connected');
++    expect(instance.status().closesAt).not.toBeNull();
++    expect(opened[0]!.discarded).toBe(2);
++    await instance.close();
++  });
++
++  test('the connection closes after the idle time', async () => {
++    const { instance, opened } = keeper({ idleMs: 120, keepAliveMs: 1000 });
++    await instance.run('id', 'user', async () => undefined);
++    await sleep(250);
++    expect(opened[0]!.closed).toBe(1);
++    expect(instance.status().state).toBe('disconnected');
++  });
++
++  test('keep-alive reads run while idle and a failed read closes the connection', async () => {
++    let calls = 0;
++    const { instance, opened } = keeper({ idleMs: 5000, keepAliveMs: 40, keepAlive: async () => { calls++; if (calls === 3) throw new Error('Recording list timeout'); } });
++    await instance.run('id', 'user', async () => undefined);
++    await sleep(200);
++    expect(calls).toBe(3);
++    expect(opened[0]!.closed).toBe(1);
++    expect(instance.status().state).toBe('disconnected');
++  });
++
++  test('Disconnect closes at once, and refuses while an action runs', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    await instance.run('id', 'user', async () => undefined);
++    let release!: () => void;
++    const running = instance.run('id', 'user', () => new Promise<void>(resolve => { release = resolve; }));
++    await sleep(5);
++    await expect(instance.disconnect()).rejects.toThrow(/running/);
++    release(); await running;
++    const status = await instance.disconnect();
++    expect(status.state).toBe('disconnected');
++    expect(opened[0]!.closed).toBe(1);
++  });
++
++  test('a second action waits for a short action, and both run one after the other', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000, waitMs: 1000 });
++    const order: string[] = [];
++    const first = instance.run('id', 'user', async () => { order.push('first start'); await sleep(50); order.push('first end'); });
++    const second = instance.run('id', 'user', async () => { order.push('second'); });
++    const third = instance.run('id', 'user', async () => { order.push('third'); });
++    await Promise.all([first, second, third]);
++    expect(order).toEqual(['first start', 'first end', 'second', 'third']);
++    expect(opened.length).toBe(1);
++    await instance.close();
++  });
++
++  test('a second action while a long one runs fails with "already running" after the wait', async () => {
++    const { instance } = keeper({ idleMs: 5000 });
++    let release!: () => void;
++    const running = instance.run('id', 'user', () => new Promise<void>(resolve => { release = resolve; }));
++    await sleep(5);
++    await expect(instance.run('id', 'user', async () => undefined)).rejects.toThrow(/already running/);
++    expect(instance.status().busy).toBe(true);
++    release(); await running;
++    await instance.close();
++  });
++
++  test('a dropped kept connection is replaced by one fresh connection', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    await instance.run('id', 'user', async () => undefined);
++    opened[0]!.alive = false; // the link dropped while idle
++    await instance.run('id', 'user', async () => undefined);
++    expect(opened.length).toBe(2);
++    await instance.close();
++  });
++
++  test('a link that drops during the action is retried once on a fresh connection', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    let attempts = 0;
++    const result = await instance.run('id', 'user', async () => { attempts++; if (attempts === 1) throw new Error('Bluetooth disconnected'); return 'ok'; });
++    expect(result).toBe('ok');
++    expect(opened.length).toBe(2);
++    expect(opened[0]!.closed).toBe(1);
++    await instance.close();
++  });
++
++  test('any failed action closes the connection and is not retried when not a link failure', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    await expect(instance.run('id', 'user', async () => { throw new Error('Recording is no longer available on the Plaud'); })).rejects.toThrow(/no longer available/);
++    expect(opened.length).toBe(1);
++    expect(opened[0]!.closed).toBe(1);
++    expect(instance.status().state).toBe('disconnected');
++  });
++
++  test('a background action closes the connection it opened', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    await instance.run('id', 'background', async () => undefined);
++    await sleep(5);
++    expect(opened[0]!.closed).toBe(1);
++    expect(instance.status().state).toBe('disconnected');
++  });
++
++  test('a background action uses a kept connection without extending it', async () => {
++    const { instance, opened } = keeper({ idleMs: 150, keepAliveMs: 1000 });
++    await instance.run('id', 'user', async () => undefined);
++    const closesAt = instance.status().closesAt;
++    await sleep(60);
++    await instance.run('id', 'background', async () => undefined);
++    expect(opened.length).toBe(1);
++    expect(instance.status().closesAt).toBe(closesAt);
++    await sleep(150);
++    expect(instance.status().state).toBe('disconnected');
++  });
++
++  test('an action waits for a keep-alive read instead of failing', async () => {
++    let release!: () => void;
++    const { instance } = keeper({ idleMs: 5000, keepAliveMs: 30, keepAlive: () => new Promise<void>(resolve => { release = resolve; }) });
++    await instance.run('id', 'user', async () => undefined);
++    await sleep(45); // the keep-alive read is in progress now
++    const action = instance.run('id', 'user', async () => 'after keep-alive');
++    setTimeout(() => release(), 20);
++    expect(await action).toBe('after keep-alive');
++    await instance.close();
++  });
++
++  test('cancel stops the action and closes the connection', async () => {
++    const { instance, opened } = keeper({ idleMs: 5000 });
++    const action = instance.run('id', 'user', (_connection, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('Bluetooth session closed')))));
++    await sleep(5);
++    instance.cancel();
++    await expect(action).rejects.toThrow();
++    expect(opened.length).toBe(1);
++    expect(opened[0]!.closed).toBeGreaterThanOrEqual(1);
++    expect(instance.status().state).toBe('disconnected');
++  });
++});
+diff --git a/src/sync/plaud-session.ts b/src/sync/plaud-session.ts
+new file mode 100644
+index 0000000..08dcd94
+--- /dev/null
++++ b/src/sync/plaud-session.ts
+@@ -0,0 +1,206 @@
++/**
++ * Keeps one logged-in Bluetooth connection to the recorder open between actions (patch 27).
++ *
++ * Before this, each action (refresh, import, delete) connected, logged in and disconnected, so each
++ * click waited 5-15 s for a new connection. The keeper opens the connection for the first action and
++ * keeps it while the user works:
++ *  - an action from the user keeps the connection for `idleMs` (3 minutes) after it ends;
++ *  - a small read (the recording list) runs every `keepAliveMs` while the connection is idle, and
++ *    closes the connection when it fails;
++ *  - background actions (automatic import) use an open connection but never extend it, and close
++ *    the connection they opened themselves, so the recorder is not held for the phone app;
++ *  - `disconnect()` closes it at once (the Disconnect button);
++ *  - any failed action closes the connection, because the recorder may still send packets for it.
++ *    The next action connects again.
++ * Only one action runs at a time. An action that arrives while another runs waits up to `waitMs`
++ * (20 s) for it, so two list requests or a keep-alive read do not fail. After that it fails with
++ * "already running", as before (for example during a long import).
++ */
++
++export interface KeptConnection {
++  /** False after the link dropped or the helper closed it (for example its 10-minute limit). */
++  readonly alive: boolean;
++  /** Drops packets that arrived while no action was waiting for them. */
++  discardPackets(): void;
++  close(): Promise<void>;
++}
++
++export type ActionKind = 'user' | 'background';
++
++export interface SessionStatus {
++  state: 'disconnected' | 'connecting' | 'connected';
++  /** An action (not a keep-alive read) runs on the connection. */
++  busy: boolean;
++  connectedAt: string | null;
++  /** When the connection closes if no other action runs. Null when it is not held for the user. */
++  closesAt: string | null;
++  idleSeconds: number;
++}
++
++export interface KeeperOptions<C extends KeptConnection, I> {
++  open: (identity: I, signal: AbortSignal) => Promise<C>;
++  keepAlive: (connection: C) => Promise<unknown>;
++  idleMs?: number;
++  keepAliveMs?: number;
++  /** How long an action waits for a running action before it fails with "already running". */
++  waitMs?: number;
++  now?: () => number;
++}
++
++const TRANSIENT = /timeout|timed out|disconnected|bridge exited|session closed|closed|session_deadline/i;
++
++export class PlaudSessionKeeper<C extends KeptConnection, I> {
++  private held: { connection: C; openedAt: number; userUntil: number } | null = null;
++  private current: { kind: ActionKind | 'keepalive'; controller: AbortController; done: Promise<void> } | null = null;
++  private opening = false;
++  private idleTimer: ReturnType<typeof setTimeout> | null = null;
++  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
++  readonly idleMs: number;
++  readonly keepAliveMs: number;
++  readonly waitMs: number;
++  private readonly now: () => number;
++
++  constructor(private readonly options: KeeperOptions<C, I>) {
++    this.idleMs = options.idleMs ?? 180_000;
++    this.keepAliveMs = options.keepAliveMs ?? 45_000;
++    this.waitMs = options.waitMs ?? 20_000;
++    this.now = options.now ?? Date.now;
++  }
++
++  /** Runs one action on the kept connection. Opens it first if needed, and retries once after a dropped link. */
++  async run<T>(identity: I, kind: ActionKind, operation: (connection: C, signal: AbortSignal) => Promise<T>): Promise<T> {
++    // Wait for a short action (a list, a keep-alive read) to end. A long one (an import) still fails.
++    const deadline = this.now() + this.waitMs;
++    while (this.current) {
++      const left = deadline - this.now();
++      if (left <= 0) throw new Error('A Plaud Bluetooth operation is already running');
++      let timer: ReturnType<typeof setTimeout> | undefined;
++      await Promise.race([this.current.done, new Promise<void>(resolve => { timer = setTimeout(resolve, left); })]);
++      clearTimeout(timer);
++    }
++    const controller = new AbortController();
++    let finish!: () => void;
++    this.current = { kind, controller, done: new Promise<void>(resolve => { finish = resolve; }) };
++    const abort = () => { void this.close(); };
++    controller.signal.addEventListener('abort', abort, { once: true });
++    try {
++      for (let attempt = 0; attempt < 2; attempt++) {
++        controller.signal.throwIfAborted();
++        const reused = this.liveConnection();
++        const connection = reused ?? await this.openConnection(identity, controller.signal);
++        try {
++          connection.discardPackets();
++          const result = await operation(connection, controller.signal);
++          this.afterSuccess(kind, Boolean(reused));
++          return result;
++        } catch (error) {
++          await this.close();
++          controller.signal.throwIfAborted();
++          // A kept connection may have dropped while idle: one fresh connection, as before patch 27.
++          if (attempt !== 0 || !(error instanceof Error) || !TRANSIENT.test(error.message)) throw error;
++        }
++      }
++      throw new Error('Plaud connection failed after one fresh retry');
++    } finally {
++      controller.signal.removeEventListener('abort', abort);
++      this.current = null;
++      finish();
++    }
++  }
++
++  /** Stops the running action (its connection closes). */
++  cancel() { this.current?.controller.abort(); }
++
++  /** The Disconnect button. Refuses while an action runs, so an import or delete is never cut. */
++  async disconnect() {
++    if (this.current && this.current.kind !== 'keepalive') throw new Error('A Plaud Bluetooth operation is running. Wait for it to finish or cancel it first.');
++    if (this.current) await this.current.done.catch(() => undefined);
++    await this.close();
++    return this.status();
++  }
++
++  status(): SessionStatus {
++    const live = this.liveConnection();
++    const busy = Boolean(this.current && this.current.kind !== 'keepalive');
++    return {
++      state: live ? 'connected' : this.opening ? 'connecting' : 'disconnected',
++      busy,
++      connectedAt: live && this.held ? new Date(this.held.openedAt).toISOString() : null,
++      closesAt: live && this.held && this.held.userUntil > 0 ? new Date(Math.max(this.held.userUntil, this.now())).toISOString() : null,
++      idleSeconds: Math.round(this.idleMs / 1000),
++    };
++  }
++
++  /** True while a live connection is held (the recorder does not advertise then). */
++  connected() { return Boolean(this.liveConnection()); }
++
++  async close() {
++    this.clearTimers();
++    const held = this.held;
++    this.held = null;
++    if (held) await held.connection.close().catch(() => undefined);
++  }
++
++  private liveConnection(): C | null {
++    if (this.held && !this.held.connection.alive) { void this.close(); return null; }
++    return this.held?.connection ?? null;
++  }
++
++  private async openConnection(identity: I, signal: AbortSignal): Promise<C> {
++    await this.close();
++    this.opening = true;
++    try {
++      const connection = await this.options.open(identity, signal);
++      this.held = { connection, openedAt: this.now(), userUntil: 0 };
++      return connection;
++    } finally { this.opening = false; }
++  }
++
++  private afterSuccess(kind: ActionKind, reused: boolean) {
++    if (!this.held) return;
++    if (kind === 'user') {
++      this.held.userUntil = this.now() + this.idleMs;
++      this.schedule();
++    } else if (!reused || this.held.userUntil === 0) {
++      // A background check that opened its own connection closes it, as before patch 27.
++      void this.close();
++    }
++  }
++
++  private schedule() {
++    this.clearTimers();
++    if (!this.held) return;
++    this.idleTimer = setTimeout(() => this.idleCheck(), Math.max(0, this.held.userUntil - this.now()) + 50);
++    this.keepAliveTimer = setInterval(() => void this.keepAliveTick(), this.keepAliveMs);
++    unref(this.idleTimer); unref(this.keepAliveTimer);
++  }
++
++  private idleCheck() {
++    if (!this.held) return;
++    if (this.current) { this.idleTimer = setTimeout(() => this.idleCheck(), 1000); unref(this.idleTimer); return; }
++    if (this.now() >= this.held.userUntil) void this.close();
++    else this.schedule();
++  }
++
++  private async keepAliveTick() {
++    const connection = this.liveConnection();
++    if (!connection || this.current) return;
++    const controller = new AbortController();
++    let finish!: () => void;
++    this.current = { kind: 'keepalive', controller, done: new Promise<void>(resolve => { finish = resolve; }) };
++    try {
++      connection.discardPackets();
++      await this.options.keepAlive(connection);
++    } catch {
++      await this.close();
++    } finally { this.current = null; finish(); }
++  }
++
++  private clearTimers() {
++    if (this.idleTimer) clearTimeout(this.idleTimer);
++    if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
++    this.idleTimer = null; this.keepAliveTimer = null;
++  }
++}
++
++function unref(timer: unknown) { (timer as { unref?: () => void } | null)?.unref?.(); }
+diff --git a/src/sync/plaud-transport.ts b/src/sync/plaud-transport.ts
+index 09cd0d2..b4f3cba 100644
+--- a/src/sync/plaud-transport.ts
++++ b/src/sync/plaud-transport.ts
+@@ -76,6 +76,12 @@ export class PlaudTransport {
+     return result;
+   }
+ 
++  /** False after the link dropped, the helper exited or close() ran. */
++  get alive() { return this.failure === null; }
++
++  /** Drops packets no action waited for, so a kept connection starts each action clean (patch 27). */
++  discardPackets() { this.events = this.events.filter(event => event.event !== 'packet'); }
++
+   async write(packet: Uint8Array) { await this.request('write', { data: Buffer.from(packet).toString('base64') }); }
+ 
+   async packet(timeoutMs = 10000): Promise<Buffer> {
+diff --git a/web/src/i18n/fr/plaudqueue.ts b/web/src/i18n/fr/plaudqueue.ts
+index b045d19..dce99fa 100644
+--- a/web/src/i18n/fr/plaudqueue.ts
++++ b/web/src/i18n/fr/plaudqueue.ts
+@@ -33,4 +33,10 @@ export const plaudqueue: Record<string, string> = {
+   'Deleted from the recorder. The vault copy stays in Trash until you empty it.': 'Supprimé de l’enregistreur. La copie du coffre reste dans la corbeille jusqu’à ce que vous la vidiez.',
+   'The vault copy of this recording is in Trash.': 'La copie de cet enregistrement dans le coffre est dans la corbeille.',
+   'Delete it from your Note Pro? OpenPlod first checks that the copy in Trash is whole. After you empty Trash, the recording is gone for good, on the recorder and in the vault.': 'Le supprimer de votre Note Pro ? OpenPlod vérifie d’abord que la copie dans la corbeille est complète. Une fois la corbeille vidée, l’enregistrement est perdu pour de bon, sur l’enregistreur et dans le coffre.',
++  // Patch 27: the kept Bluetooth connection.
++  'Connected, closes in {time}': 'Connecté, fermeture dans {time}',
++  'Disconnect': 'Déconnecter',
++  'Disconnect failed': 'Échec de la déconnexion',
++  'Disconnected. The Plaud phone app can connect to the recorder now.': 'Déconnecté. L’application Plaud du téléphone peut maintenant se connecter à l’enregistreur.',
++  'While OpenPlod is connected, the Plaud phone app cannot connect to the recorder. Click Disconnect to let the phone app connect.': 'Tant qu’OpenPlod est connecté, l’application Plaud du téléphone ne peut pas se connecter à l’enregistreur. Cliquez sur Déconnecter pour la laisser se connecter.',
+ }
+diff --git a/web/src/lib/activity.ts b/web/src/lib/activity.ts
+index 0e06c01..c1cdcb7 100644
+--- a/web/src/lib/activity.ts
++++ b/web/src/lib/activity.ts
+@@ -238,7 +238,9 @@ async function poll() {
+ function schedule() {
+   if (timer !== null) window.clearTimeout(timer)
+   const busy = snapshot.jobs.some(job => ACTIVE.has(job.status))
+-  timer = window.setTimeout(() => void poll(), plaudBusy(snapshot.plaud) ? PLAUD_MS : busy ? FAST_MS : IDLE_MS)
++  // While OpenPlod holds the recorder, poll often enough that the page sees it close (patch 27).
++  const held = snapshot.plaud?.connection?.state === 'connected'
++  timer = window.setTimeout(() => void poll(), plaudBusy(snapshot.plaud) ? PLAUD_MS : busy || held ? FAST_MS : IDLE_MS)
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index 6fdb825..12f0da0 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -461,7 +461,15 @@ export interface PlaudAutomaticStatus {
+   retryAt: string | null
+   current: { sessionId: number; phase: 'downloading' | 'saving'; bytesDone: number; bytesTotal: number } | null
+ }
+-export interface PlaudActivity { queue: PlaudQueueStatus; automatic: PlaudAutomaticStatus | null }
++/** The kept Bluetooth connection to the recorder (patch 27). */
++export interface PlaudConnectionStatus {
++  state: 'disconnected' | 'connecting' | 'connected'
++  busy: boolean
++  connectedAt: string | null
++  closesAt: string | null
++  idleSeconds: number
++}
++export interface PlaudActivity { queue: PlaudQueueStatus; automatic: PlaudAutomaticStatus | null; connection?: PlaudConnectionStatus }
+ 
+ export interface DeviceRecording {
+   sessionId: number
+@@ -921,6 +929,11 @@ export const api = {
+     return res.data
+   },
+   cancelDeviceOperation: () => fetchJSON('/plaud/device-cancel', { method: 'POST', signal: AbortSignal.timeout(10000) }),
++  /** Closes the kept Bluetooth connection at once. Fails while an import or delete runs. */
++  disconnectPlaud: async (): Promise<PlaudConnectionStatus> => {
++    const res = await fetchJSON<ApiEnvelope<PlaudConnectionStatus>>('/plaud/disconnect', { method: 'POST', signal: AbortSignal.timeout(10000) })
++    return res.data
++  },
+   /** withoutCopy deletes a recording that is not in the vault; the caller must have warned that it is lost for good. */
+   deleteDeviceRecording: async (sessionId: number, signal?: AbortSignal, options: { withoutCopy?: boolean; fromTrash?: boolean } = {}): Promise<{ deleted: boolean; alreadyGone: boolean; remaining: number }> => {
+     const res = await fetchJSON<ApiEnvelope<{ deleted: boolean; alreadyGone: boolean; remaining: number }>>('/plaud/device-delete', {
+diff --git a/web/src/pages/DesktopPlaud.tsx b/web/src/pages/DesktopPlaud.tsx
+index 3314f6f..7d02a98 100644
+--- a/web/src/pages/DesktopPlaud.tsx
++++ b/web/src/pages/DesktopPlaud.tsx
+@@ -1,6 +1,6 @@
+ import { useCallback, useEffect, useRef, useState } from 'react'
+ import { Link } from 'react-router-dom'
+-import { AudioLines, Bluetooth, Check, CheckCircle2, Clock3, Download, FileAudio, FolderOpen, HardDrive, Loader2, Radio, RefreshCw, ShieldCheck, Trash2, X } from "@/components/icons"
++import { AudioLines, Bluetooth, Check, CheckCircle2, Clock3, Download, FileAudio, FolderOpen, HardDrive, Loader2, Radio, RefreshCw, ShieldCheck, Smartphone, Trash2, Unplug, X } from "@/components/icons"
+ import { Button } from '@/components/ui/button'
+ import { IconButton } from '@/components/ui/icon-button'
+ import { NoteDialog } from '@/components/NoteDialogs'
+@@ -16,8 +16,9 @@ import '@/components/plaud-activity.css'
+ 
+ const sessionDate = (session: DeviceRecording) => formatDate(session.sessionId * 1000, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+ 
+-// Each Bluetooth action opens and closes its own connection, so the page keeps the last check
+-// here while the app runs. Leaving and reopening the page then shows it instead of "Not connected".
++// The service keeps the Bluetooth connection for a few minutes after an action (patch 27), then closes
++// it. The page keeps the last check here while the app runs. Leaving and reopening the page then
++// shows it instead of "Not connected".
+ let lastCheck: { status: PlaudStatus | null; sessions: DeviceRecording[] | null; checkedAt: Date | null } = { status: null, sessions: null, checkedAt: null }
+ type DeleteMode = 'verified' | 'importFirst' | 'withoutCopy' | 'trashed'
+ 
+@@ -47,6 +48,28 @@ export function DesktopPlaud() {
+   const waitingIds = new Set(queue?.state === 'running' ? queue.waiting.map(item => item.sessionId) : [])
+   const busy = phase !== 'idle' || queueRunning
+   const pending = sessions?.filter(session => !session.recordingId) || []
++  // Patch 27: the kept connection. While it is open the phone app cannot reach the recorder.
++  const connection = plaud?.connection ?? null
++  const held = connection?.state === 'connected'
++  const [now, setNow] = useState(() => Date.now())
++  const [disconnecting, setDisconnecting] = useState(false)
++  useEffect(() => {
++    if (!held) return
++    setNow(Date.now())
++    const timer = window.setInterval(() => setNow(Date.now()), 1000)
++    return () => window.clearInterval(timer)
++  }, [held])
++  const closesIn = held && connection?.closesAt ? Math.max(0, Math.round((Date.parse(connection.closesAt) - now) / 1000)) : null
++  const countdown = closesIn === null ? '' : `${Math.floor(closesIn / 60)}:${String(closesIn % 60).padStart(2, '0')}`
++  const disconnect = async () => {
++    setDisconnecting(true); setError('')
++    try {
++      await api.disconnectPlaud()
++      if (mounted.current) setNotice(t('Disconnected. The Plaud phone app can connect to the recorder now.'))
++    } catch (failure) {
++      if (mounted.current) setError(failure instanceof Error ? failure.message : t('Disconnect failed'))
++    } finally { refreshActivity(); if (mounted.current) setDisconnecting(false) }
++  }
+ 
+   const loadStats = useCallback(() => {
+     void api.getStats().then(value => { if (mounted.current) { setStats(value); setStatsError('') } })
+@@ -80,7 +103,7 @@ export function DesktopPlaud() {
+             await new Promise(resolve => window.setTimeout(resolve, 3000))
+           }
+         }
+-        if (!controller.signal.aborted) { setSessions(files); setCheckedAt(new Date()); setSelected(current => current.filter(id => files.some(file => file.sessionId === id && !file.recordingId))) }
++        if (!controller.signal.aborted) { setSessions(files); setCheckedAt(new Date()); setSelected(current => current.filter(id => files.some(file => file.sessionId === id && !file.recordingId))); refreshActivity() }
+       } else { setSessions(null); setCheckedAt(null); setSelected([]) }
+     } catch (failure) {
+       if (!mounted.current || controller.signal.aborted) return
+@@ -156,6 +179,7 @@ export function DesktopPlaud() {
+         : mode === 'withoutCopy' ? t('Deleted from the recorder. No copy was saved.')
+         : mode === 'trashed' ? t('Deleted from the recorder. The vault copy stays in Trash until you empty it.')
+         : t('Deleted from the recorder. The vault copy is kept.'))
++      refreshActivity()
+     } catch (failure) {
+       if (mounted.current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : t('Delete from the recorder failed'))
+     } finally {
+@@ -172,7 +196,7 @@ export function DesktopPlaud() {
+   }
+ 
+   const access = sessions !== null
+-  const statusLabel = queueRunning && phase === 'idle' ? plaudPhaseLabel(queue?.current?.phase) : phase === 'cancelling' ? t('Cancelling') : phase === 'scanning' ? t('Searching nearby') : phase === 'listing' ? t('Reading device') : phase === 'downloading' ? t('Importing audio') : phase === 'deleting' ? t('Deleting from recorder') : access ? t('Access verified') : status?.deviceDetected ? t('Device detected') : status ? t('Not detected') : t('Not connected')
++  const statusLabel = queueRunning && phase === 'idle' ? plaudPhaseLabel(queue?.current?.phase) : phase === 'cancelling' ? t('Cancelling') : phase === 'scanning' ? t('Searching nearby') : phase === 'listing' ? t('Reading device') : phase === 'downloading' ? t('Importing audio') : phase === 'deleting' ? t('Deleting from recorder') : held && !queueRunning ? t('Connected') : access ? t('Access verified') : status?.deviceDetected ? t('Device detected') : status ? t('Not detected') : t('Not connected')
+   const states = [
+     { icon: Radio, name: t('Bluetooth discovery'), value: status ? status.deviceDetected ? t('Detected') : t('Not detected') : phase === 'scanning' ? t('Searching') : t('Not checked'), ok: !!status?.deviceDetected },
+     { icon: Bluetooth, name: t('Bluetooth connection'), value: access || status?.connectionVerified ? t('Verified') : t('Not verified'), ok: access || !!status?.connectionVerified },
+@@ -194,6 +218,11 @@ export function DesktopPlaud() {
+           <div className="plaud-connect-actions"><Button disabled={busy} onClick={() => void scan()}>{busy ? <Loader2 className="animate-spin" /> : status ? <RefreshCw /> : <Bluetooth />}{phase === 'scanning' ? t('Connecting') : phase === 'listing' ? t('Reading recordings') : status ? t('Refresh recordings') : t('Connect Note Pro')}</Button>
+             {busy && <IconButton label={t('Cancel device operation')} onClick={() => void cancel()}><X /></IconButton>}</div>
+           <div className="plaud-secondary-actions"><Button size="sm" variant="outline" disabled={busy || !pending.length} onClick={() => setConfirmation(pending)}><Download />{t('Import new')}</Button><Button asChild variant="outline" size="sm"><Link to="/recordings"><FolderOpen />{t('Open library')}</Link></Button></div>
++          {held && <div className="plaud-kept" role="status">
++            <div className="plaud-kept-row"><span className="plaud-state" data-verified="true"><i />{countdown ? t('Connected, closes in {time}', { time: countdown }) : t('Connected')}</span>
++              <Button size="sm" variant="outline" disabled={busy || disconnecting || !!connection?.busy} onClick={() => void disconnect()}>{disconnecting ? <Loader2 className="animate-spin" /> : <Unplug />}{t('Disconnect')}</Button></div>
++            <p className="plaud-phone-note"><Smartphone /><span>{t('While OpenPlod is connected, the Plaud phone app cannot connect to the recorder. Click Disconnect to let the phone app connect.')}</span></p>
++          </div>}
+         </div>
+       </section>
+       <section className="plaud-health" aria-label={t('Connection health')}><header className="plaud-section-heading"><span className="plaud-section-icon"><ShieldCheck /></span><div><h2>{t('Connection health')}</h2><p>{access ? t('Recording list verified on this computer') : t('Awaiting verified device access')}</p></div>{access && <CheckCircle2 className="plaud-positive" />}</header>
+diff --git a/web/src/pages/desktop-plaud.css b/web/src/pages/desktop-plaud.css
+index a2948d8..6ddb1fc 100644
+--- a/web/src/pages/desktop-plaud.css
++++ b/web/src/pages/desktop-plaud.css
+@@ -27,6 +27,13 @@
+ .plaud-connect-actions > button:first-child { flex: 1; }
+ .plaud-secondary-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+ .plaud-secondary-actions > * { flex: 1; font-size: 11px; padding-inline: 8px; }
++/* Patch 27: the kept Bluetooth connection, its Disconnect button and the phone-app note. */
++.plaud-kept { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; display: grid; gap: 8px; }
++.plaud-kept { min-width: 0; }
++.plaud-kept-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px; font-size: 12px; }
++.plaud-kept-row button { font-size: 11px; flex-shrink: 0; }
++.plaud-phone-note { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: 11px; line-height: 1.45; color: var(--muted-foreground); }
++.plaud-phone-note svg { width: 15px; height: 15px; flex-shrink: 0; margin-top: 1px; }
+ .plaud-health { padding: 0 0 16px 24px; border-left: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+ .plaud-section-heading { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; min-height: 48px; }
+ .plaud-section-heading > div { flex: 1; min-width: 0; }
