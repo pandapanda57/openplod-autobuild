@@ -118,7 +118,7 @@ jobs:
           if ([version]$version -lt [version]'7.18.3') { throw "React Router is $version, expected 7.18.3 or later" }
           Write-Host "React Router $version"
 
-      - name: Update Rust crates (at least a day old)
+      - name: Update Rust crates (at least a day old; security fixes at once)
         working-directory: openplod
         run: |
           foreach ($dir in 'src-tauri', 'src-tauri/plaud-bridge') {
