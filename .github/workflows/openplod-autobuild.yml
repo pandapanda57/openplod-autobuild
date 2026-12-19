@@ -132,13 +132,27 @@ jobs:
 
       - name: Get the newest stable ffmpeg (LGPL build, checksum checked)
         run: |
-          $names = gh api repos/BtbN/FFmpeg-Builds/releases/latest --jq '[.assets[].name]' | ConvertFrom-Json
-          $name = $names | Where-Object { $_ -match '^ffmpeg-n(\d+)\.(\d+)-latest-win64-lgpl-shared-\1\.\2\.zip$' } |
-            Sort-Object { [version]($_ -replace '^ffmpeg-n([\d.]+)-.*$', '$1') } | Select-Object -Last 1
-          if (-not $name) { throw 'No stable LGPL ffmpeg build found' }
-          gh release download latest --repo BtbN/FFmpeg-Builds --pattern $name --pattern checksums.sha256 --dir ffmpeg-download
-          $hash = (Get-FileHash "ffmpeg-download/$name" -Algorithm SHA256).Hash.ToLower()
-          if (-not (Select-String -Path ffmpeg-download/checksums.sha256 -SimpleMatch "$hash  $name" -Quiet)) { throw 'ffmpeg checksum mismatch' }
+          # Read the release with the TAG "latest". GitHub's releases/latest can return a dated
+          # release for over an hour each day, and its file names differ (run 50492706816).
+          # BtbN deletes and recreates the tag once a day, so try again for up to 10 minutes.
+          $name = $null
+          $problem = ''
+          for ($try = 1; $try -le 21; $try++) {
+            if ($try -gt 1) { Write-Host "Try $($try - 1): $problem. Next try in 30 s."; Start-Sleep -Seconds 30 }
+            if (Test-Path ffmpeg-download) { Remove-Item -Recurse -Force ffmpeg-download }
+            $json = gh api repos/BtbN/FFmpeg-Builds/releases/tags/latest --jq '[.assets[].name]'
+            if ($LASTEXITCODE) { $problem = 'Could not read the ffmpeg release'; continue }
+            $found = $json | ConvertFrom-Json | Where-Object { $_ -match '^ffmpeg-n(\d+)\.(\d+)-latest-win64-lgpl-shared-\1\.\2\.zip$' } |
+              Sort-Object { [version]($_ -replace '^ffmpeg-n([\d.]+)-.*$', '$1') } | Select-Object -Last 1
+            if (-not $found) { $problem = 'No stable LGPL ffmpeg build found'; continue }
+            gh release download latest --repo BtbN/FFmpeg-Builds --pattern $found --pattern checksums.sha256 --dir ffmpeg-download
+            if ($LASTEXITCODE -or -not (Test-Path "ffmpeg-download/$found") -or -not (Test-Path ffmpeg-download/checksums.sha256)) { $problem = 'ffmpeg download failed'; continue }
+            $hash = (Get-FileHash "ffmpeg-download/$found" -Algorithm SHA256).Hash.ToLower()
+            if (-not (Select-String -Path ffmpeg-download/checksums.sha256 -SimpleMatch "$hash  $found" -Quiet)) { $problem = 'ffmpeg checksum mismatch'; continue }
+            $name = $found
+            break
+          }
+          if (-not $name) { throw $problem }
           Expand-Archive "ffmpeg-download/$name" -DestinationPath ffmpeg-download/x
           $top = Get-ChildItem ffmpeg-download/x -Directory | Select-Object -First 1
           $dest = 'openplod/src-tauri/resources/ffmpeg'
