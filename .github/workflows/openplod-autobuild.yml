@@ -132,25 +132,36 @@ jobs:
 
       - name: Get the newest stable ffmpeg (LGPL build, checksum checked)
         run: |
-          # Read the release with the TAG "latest". GitHub's releases/latest can return a dated
-          # release for over an hour each day, and its file names differ (run 50492706816).
-          # BtbN deletes and recreates the tag once a day, so try again for up to 10 minutes.
+          # Use the newest DATED release (tag autobuild-<date>), not the one tagged "latest". BtbN
+          # deletes and recreates "latest" every day, and on 2026-12-24 it was missing for over an
+          # hour (run 51609438736). Dated releases hold the same builds and stay up for about two
+          # weeks. If one cannot be used, take the next older one (three at most).
+          $source = 'FFmpeg-Builds/FFmpeg-Builds' # BtbN's builds; the address was BtbN/FFmpeg-Builds
           $name = $null
           $problem = ''
-          for ($try = 1; $try -le 21; $try++) {
-            if ($try -gt 1) { Write-Host "Try $($try - 1): $problem. Next try in 30 s."; Start-Sleep -Seconds 30 }
-            if (Test-Path ffmpeg-download) { Remove-Item -Recurse -Force ffmpeg-download }
-            $json = gh api repos/BtbN/FFmpeg-Builds/releases/tags/latest --jq '[.assets[].name]'
-            if ($LASTEXITCODE) { $problem = 'Could not read the ffmpeg release'; continue }
-            $found = $json | ConvertFrom-Json | Where-Object { $_ -match '^ffmpeg-n(\d+)\.(\d+)-latest-win64-lgpl-shared-\1\.\2\.zip$' } |
-              Sort-Object { [version]($_ -replace '^ffmpeg-n([\d.]+)-.*$', '$1') } | Select-Object -Last 1
-            if (-not $found) { $problem = 'No stable LGPL ffmpeg build found'; continue }
-            gh release download latest --repo BtbN/FFmpeg-Builds --pattern $found --pattern checksums.sha256 --dir ffmpeg-download
-            if ($LASTEXITCODE -or -not (Test-Path "ffmpeg-download/$found") -or -not (Test-Path ffmpeg-download/checksums.sha256)) { $problem = 'ffmpeg download failed'; continue }
-            $hash = (Get-FileHash "ffmpeg-download/$found" -Algorithm SHA256).Hash.ToLower()
-            if (-not (Select-String -Path ffmpeg-download/checksums.sha256 -SimpleMatch "$hash  $found" -Quiet)) { $problem = 'ffmpeg checksum mismatch'; continue }
-            $name = $found
-            break
+          for ($try = 1; $try -le 5 -and -not $name; $try++) {
+            if ($try -gt 1) { Write-Host "Try $($try - 1) failed: $problem. Next try in 30 s."; Start-Sleep -Seconds 30 }
+            $json = gh api "repos/$source/releases?per_page=10"
+            if ($LASTEXITCODE) { $problem = 'Could not read the ffmpeg releases'; continue }
+            $dated = $json | ConvertFrom-Json | Where-Object { -not $_.draft -and $_.tag_name -match '^autobuild-\d{4}(-\d\d){4}$' } |
+              Sort-Object tag_name -Descending | Select-Object -First 3
+            if (-not $dated) { $problem = 'No dated ffmpeg release found'; continue }
+            foreach ($release in $dated) {
+              $tag = $release.tag_name
+              if ($problem) { Write-Host "$problem. Now trying $tag." }
+              if (Test-Path ffmpeg-download) { Remove-Item -Recurse -Force ffmpeg-download }
+              # e.g. ffmpeg-n9.1-58-gdc3fa0e87b-win64-lgpl-shared-9.1.zip
+              $found = $release.assets.name | Where-Object { $_ -match '^ffmpeg-n(\d+\.\d+)(\.\d+)?(-\d+-g[0-9a-f]+)?-win64-lgpl-shared-\1\.zip$' } |
+                Sort-Object { [version]($_ -replace '^.*-(\d+\.\d+)\.zip$', '$1') } | Select-Object -Last 1
+              if (-not $found) { $problem = "No stable LGPL ffmpeg build in $tag"; continue }
+              gh release download $tag --repo $source --pattern $found --pattern checksums.sha256 --dir ffmpeg-download
+              if ($LASTEXITCODE -or -not (Test-Path "ffmpeg-download/$found") -or -not (Test-Path ffmpeg-download/checksums.sha256)) { $problem = "ffmpeg download failed from $tag"; continue }
+              $hash = (Get-FileHash "ffmpeg-download/$found" -Algorithm SHA256).Hash.ToLower()
+              if (-not (Select-String -Path ffmpeg-download/checksums.sha256 -SimpleMatch "$hash  $found" -Quiet)) { $problem = "ffmpeg checksum mismatch in $tag"; continue }
+              $name = $found
+              Write-Host "Using $name from $tag"
+              break
+            }
           }
           if (-not $name) { throw $problem }
           Expand-Archive "ffmpeg-download/$name" -DestinationPath ffmpeg-download/x
@@ -238,7 +249,7 @@ jobs:
           @(
             "Official OpenPlod $env:OFFICIAL_TAG with this repository's patches.",
             "", "- Bun $bun", "- $rust",
-            "- Bundled $env:FFMPEG_VERSION (LGPL build $env:FFMPEG_ZIP from https://github.com/BtbN/FFmpeg-Builds ; source: https://github.com/FFmpeg/FFmpeg ; licence text in the app's ffmpeg folder)",
+            "- Bundled $env:FFMPEG_VERSION (LGPL build $env:FFMPEG_ZIP from https://github.com/FFmpeg-Builds/FFmpeg-Builds ; source: https://github.com/FFmpeg/FFmpeg ; licence text in the app's ffmpeg folder)",
             "- npm packages and Rust crates updated within OpenPlod's version ranges (at least a day old; security fixes at once)",
             "", "Your vault is backed up automatically before the update installs. Builds are unsigned for Windows (SmartScreen may warn on a manual install).",
             "", "<details><summary>Checks</summary>", "", '```', (Get-Content ../out/notes-tests.txt -Raw), (Get-Content ../out/notes-audit.md -Raw), '```', "</details>"

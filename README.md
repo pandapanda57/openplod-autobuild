@@ -8,7 +8,7 @@ What each build changes compared with official OpenPlod:
 
 - **Bun**: the newest release, checksum and Windows signature verified.
 - **Rust**: the newest stable compiler.
-- **ffmpeg**: the newest stable release line, bundled with the app (LGPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), checksum verified; licence text ships in the app's `ffmpeg` folder; source at [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg)). OpenPlod uses it instead of any ffmpeg installed on the computer.
+- **ffmpeg**: the newest stable release line, bundled with the app (LGPL build from [FFmpeg-Builds/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds), checksum verified; licence text ships in the app's `ffmpeg` folder; source at [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg)). OpenPlod uses it instead of any ffmpeg installed on the computer.
 - **npm packages and Rust crates**: newest versions within OpenPlod's own version ranges, once they have been public for at least a day. Security fixes for npm packages are applied at once.
 - **Patches** in `.github/patches/`:
   - Windows fix for Plaud Bluetooth imports (resume file opened without append mode)
